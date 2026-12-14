@@ -1,0 +1,283 @@
+/* Workbook parser: turns the Gulf RRBO & EPR Tracking System workbook into a plain data model.
+ * Tables are located by their header labels (not fixed cell addresses), so the parser keeps
+ * working when rows are added or sections move, as long as the column headings stay the same.
+ * Formula cells are read from the values Excel last calculated and saved.
+ */
+(function (global) {
+  'use strict';
+
+  const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase();
+
+  function excelDate(v) {
+    if (v == null || v === '') return null;
+    if (v instanceof Date) return isNaN(v) ? null : v;
+    if (typeof v === 'number' && v > 20000 && v < 80000) {
+      return new Date(Date.UTC(1899, 11, 30) + Math.round(v * 86400000));
+    }
+    if (typeof v === 'string') {
+      const m = v.match(/(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
+      if (m) return new Date(Date.UTC(+m[3], +m[2] - 1, +m[1]));
+    }
+    return null;
+  }
+
+  function num(v) {
+    if (v == null || v === '') return null;
+    if (typeof v === 'number') return isFinite(v) ? v : null;
+    const n = parseFloat(String(v).replace(/[,₹\s]/g, ''));
+    return isFinite(n) ? n : null;
+  }
+  const n0 = (v) => num(v) || 0;
+  const str = (v) => (v == null ? '' : String(v).replace(/\s+/g, ' ').trim());
+
+  function sheetRows(ws) {
+    return XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null, blankrows: true });
+  }
+
+  /** Find the first sheet + header row containing all `labels` (contiguous header block). */
+  function findTable(wb, labels, opts) {
+    opts = opts || {};
+    const want = labels.map(norm);
+    for (const name of wb.SheetNames) {
+      const rows = sheetRows(wb.Sheets[name]);
+      for (let r = 0; r < Math.min(rows.length, 80); r++) {
+        const row = rows[r] || [];
+        const cells = row.map(norm);
+        const startCol = cells.indexOf(want[0]);
+        if (startCol < 0) continue;
+        if (!want.every((w) => cells.includes(w))) continue;
+        // header block = contiguous non-empty cells from startCol
+        const cols = {};
+        for (let c = startCol; c < row.length; c++) {
+          if (row[c] == null || row[c] === '') break;
+          cols[norm(row[c])] = c;
+        }
+        return { sheet: name, rows, headerRow: r, startCol, cols };
+      }
+    }
+    if (opts.optional) return null;
+    throw new Error('Could not find a table with the column "' + labels[0] + '" in the workbook.');
+  }
+
+  /** Read records below a header until the key column is empty (skipping a few blanks). */
+  function readRecords(t, keyLabel, stopWhen) {
+    const keyCol = t.cols[norm(keyLabel)];
+    const out = [];
+    let blanks = 0;
+    for (let r = t.headerRow + 1; r < t.rows.length; r++) {
+      const row = t.rows[r] || [];
+      const key = row[keyCol];
+      if (stopWhen && stopWhen(row, key)) break;
+      if (key == null || key === '') { if (++blanks > 3) break; continue; }
+      blanks = 0;
+      const get = (label) => {
+        const c = t.cols[norm(label)];
+        return c == null ? null : row[c];
+      };
+      out.push({ get, row: r + 1 });
+    }
+    return out;
+  }
+
+  /** Strip vendor codes like "(102277)" and normalise spacing/case for grouping. */
+  function refinerName(s) {
+    const clean = str(s).replace(/\(\s*\d+\s*\)/g, '').replace(/\s+/g, ' ').trim();
+    return clean;
+  }
+  function refinerKey(s) {
+    return refinerName(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\b(pvt|ltd|private|limited|group|industry|industries)\b/g, '').replace(/\s+/g, ' ').trim();
+  }
+
+  function findLabelValue(wb, label) {
+    const want = norm(label);
+    for (const name of wb.SheetNames) {
+      const rows = sheetRows(wb.Sheets[name]);
+      for (let r = 0; r < Math.min(rows.length, 60); r++) {
+        const row = rows[r] || [];
+        for (let c = 0; c < row.length; c++) {
+          if (norm(row[c]) === want) {
+            for (let k = c + 1; k < row.length; k++) if (row[k] != null && row[k] !== '') return row[k];
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function parseProcurement(wb) {
+    const t = findTable(wb, ['Entry ID', 'Supplier', 'Destination Plant', 'PO Qty (MT)']);
+    return readRecords(t, 'Entry ID').map(({ get, row }) => {
+      const poQty = n0(get('PO Qty (MT)'));
+      const remark = str(get('Status / original remarks'));
+      const deliveredFlag = norm(get('Delivered? Yes / No'));
+      const deliveredDate = excelDate(get('Delivered Date'));
+      const dispatched = num(get('Dispatched / received quantity (MT)'));
+      const eprC = n0(get('EPR Credits Committed (MT)'));
+      const eprT = n0(get('EPR Credits Transferred (MT)'));
+      const eprRate = num(get('EPR Credit Value (₹/kg)'));
+      const cancelled = /cancel/i.test(remark) || (poQty === 0 && /cancel|closed/i.test(remark + ' ' + str(get('PO Status'))));
+      const delivered = deliveredFlag === 'yes';
+      let stage;
+      if (cancelled) stage = 'Cancelled';
+      else if (delivered) stage = eprC - eprT > 0.01 ? 'Delivered – EPR pending' : 'Completed';
+      else if (deliveredDate) stage = 'Arrived – confirm delivery';
+      else if (dispatched && dispatched > 0) stage = 'In transit';
+      else stage = 'Awaiting dispatch';
+      const flags = [];
+      if (!cancelled && deliveredDate && !delivered) flags.push('Arrival date entered but "Delivered?" is not Yes');
+      if (!cancelled && !deliveredFlag) flags.push('"Delivered?" Yes / No not filled');
+      if (eprC > 0 && !eprRate) flags.push('EPR rate blank – EPR saving shows as ₹0');
+      if (eprT - eprC > 0.01) flags.push('EPR transferred exceeds committed');
+      if (dispatched && dispatched - poQty > 0.01 && poQty > 0) flags.push('Dispatched exceeds PO quantity');
+      const date = excelDate(get('Date'));
+      return {
+        id: str(get('Entry ID')), excelRow: row,
+        month: date ? Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1) : null,
+        supplier: refinerName(get('Supplier')), supplierKey: refinerKey(get('Supplier')),
+        plant: str(get('Destination Plant')), grade: str(get('RRBO Grade')),
+        po: str(get('PO Number')), poDate: excelDate(get('PO Released Date')), poDateRaw: str(get('PO Released Date')),
+        poQty, dispatched, deliveredDate, delivered,
+        price: num(get('RRBO Purchase Price (₹/kg)')),
+        refPrice: num(get('Base Oil Ref. Price on Date of Negotiation (₹/kg)')),
+        delta: num(get('Delta from virgin base oil (₹/kg)')),
+        eprCommitted: eprC, eprTransferred: eprT, eprPending: Math.max(0, eprC - eprT), eprRate,
+        baseCommitted: n0(get('Base Saving Committed (₹ lakh)')),
+        eprSavCommitted: n0(get('EPR Saving Committed (₹ lakh)')),
+        totalCommitted: n0(get('Total Net Committed Saving (₹ lakh)')),
+        baseRealised: n0(get('Base Saving Realised (₹ lakh)')),
+        eprSavRealised: n0(get('EPR Saving Realised (₹ lakh)')),
+        totalRealised: n0(get('Total Net Realised Saving (₹ lakh)')),
+        pendingSaving: n0(get('Savings Pending Realisation (₹ lakh)')),
+        remark, source: str(get('Source Type')) || 'Direct procurement',
+        linkedCollection: str(get('Linked Collection ID')),
+        cancelled, stage, flags,
+      };
+    });
+  }
+
+  function parseCollections(wb) {
+    const t = findTable(wb, ['Collection ID', 'Collection Month', 'Re-refiner'], { optional: true });
+    if (!t) return [];
+    return readRecords(t, 'Collection ID').map(({ get }) => {
+      const m = excelDate(get('Collection Month'));
+      return {
+        id: str(get('Collection ID')),
+        month: m ? Date.UTC(m.getUTCFullYear(), m.getUTCMonth(), 1) : null,
+        refiner: refinerName(get('Re-refiner')),
+        source: str(get('OEM / Collection Source')),
+        barrels: num(get('No. of Barrels')),
+        usedOilMT: n0(get('Used Oil Collected (MT)')),
+        rrboCommitted: n0(get('RRBO Committed from Collection (MT)')),
+        eprCommitted: n0(get('EPR Credits Committed (MT)')),
+        eprTransferred: n0(get('EPR Credits Transferred (MT)')),
+        totalCommitted: n0(get('Total Committed Saving (₹ lakh)')),
+        totalRealised: n0(get('Total Realised Saving (₹ lakh)')),
+        stage: str(get('Collection / Refining Stage')),
+        nextAction: str(get('Next Action / Evidence')),
+        rrboExpected: n0(get('RRBO Still Expected (MT)')),
+        eprExpected: n0(get('EPR Still Expected (MT)')),
+        date: excelDate(get('Actual Collection Date')),
+        litres: num(get('Collected Volume (L)')),
+        costExGst: num(get('Invoice Cost ex GST (₹)')),
+        extraCost: num(get('Extra Cash / Other Cost (₹)')),
+        totalCost: num(get('Total Acquisition Cost ex GST + Extras (₹)')),
+        allInPerL: num(get('All-in Acquisition Cost per Litre (₹/L)')),
+        weightBasis: str(get('Weight Basis')),
+        oilType: str(get('Used Oil Type')),
+        state: str(get('Pickup State')),
+      };
+    });
+  }
+
+  function parseLeads(wb) {
+    const t = findTable(wb, ['Lead ID', 'Customer Account', 'Current Status'], { optional: true });
+    if (!t) return [];
+    return readRecords(t, 'Lead ID').map(({ get }) => ({
+      id: str(get('Lead ID')),
+      created: excelDate(get('Lead Creation Date')),
+      owner: str(get('Lead Owner')),
+      customer: str(get('Customer Account')),
+      segment: str(get('Customer Segment')),
+      city: str(get('City')), state: str(get('State')),
+      oilType: str(get('Used Oil Type')),
+      quantity: str(get('Quantity Available')),
+      refiner: refinerName(get('Authorized Re-refiner Mapped')),
+      quote: str(get('Re-refiner Quote Price')),
+      finalPrice: str(get('Final Agreed Price')),
+      expectedPickup: excelDate(get('Expected Pickup Date')),
+      collected: excelDate(get('Actual Collection Date')),
+      status: str(get('Current Status')) || 'New Lead',
+      remarks: str(get('Remarks')),
+    }));
+  }
+
+  function parseStock(wb) {
+    const t = findTable(wb, ['Plant', 'Storage Capacity (MT)', 'CURRENT STOCK (MT)'], { optional: true });
+    const plants = [];
+    if (t) {
+      readRecords(t, 'Plant', (row, key) => /^total$/i.test(str(key))).forEach(({ get }) => {
+        const name = str(get('Plant'));
+        if (!name) return;
+        plants.push({
+          plant: name,
+          capacity: n0(get('Storage Capacity (MT)')),
+          opening: n0(get('Opening Stock (MT)')),
+          received: n0(get('Received to Date (MT)')),
+          used: n0(get('Used to Date (MT)')),
+          stock: n0(get('CURRENT STOCK (MT)')),
+          free: n0(get('Free Capacity (MT)')),
+          pipeline: n0(get('Pipeline (MT)')),
+          projected: n0(get('Projected Stock (MT)')),
+          status: str(get('Projected Status')),
+        });
+      });
+    }
+    const u = findTable(wb, ['Usage ID', 'Usage Date', 'RRBO Used (MT)'], { optional: true });
+    const usage = [];
+    if (u) {
+      readRecords(u, 'Usage ID').forEach(({ get }) => {
+        const d = excelDate(get('Usage Date'));
+        const mt = num(get('RRBO Used (MT)'));
+        if (!d || mt == null) return;
+        usage.push({
+          id: str(get('Usage ID')), date: d,
+          month: Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1),
+          plant: str(get('Plant')), product: str(get('Product Blended')),
+          batch: str(get('Blend Batch / Reference')), mt,
+        });
+      });
+    }
+    return { plants, usage };
+  }
+
+  function parseChecks(wb) {
+    const t = findTable(wb, ['Check', 'Issue count / delta', 'Status'], { optional: true });
+    if (!t) return [];
+    return readRecords(t, 'Check').map(({ get }) => ({
+      check: str(get('Check')),
+      count: num(get('Issue count / delta')),
+      status: str(get('Status')).toUpperCase(),
+      where: str(get('Where to fix')),
+      rule: str(get('Control rule')),
+    })).filter((c) => c.status);
+  }
+
+  function parse(arrayBuffer, fileName) {
+    const wb = XLSX.read(arrayBuffer, { type: 'array', cellDates: false, cellFormula: false, cellHTML: false, cellStyles: false });
+    const procurement = parseProcurement(wb);
+    if (!procurement.length) throw new Error('The procurement journal has no entries.');
+    const asOf = excelDate(findLabelValue(wb, 'AS-OF DATE')) || excelDate(findLabelValue(wb, 'As-of date')) || new Date();
+    return {
+      fileName: fileName || 'workbook.xlsx',
+      asOf,
+      parsedAt: new Date(),
+      procurement,
+      collections: parseCollections(wb),
+      leads: parseLeads(wb),
+      stock: parseStock(wb),
+      checks: parseChecks(wb),
+    };
+  }
+
+  global.EPRParser = { parse, excelDate, refinerName, refinerKey };
+})(window);
