@@ -81,6 +81,8 @@
     try { localStorage.removeItem(STORE_KEY); } catch (e) { /* ignore */ }
     load(b64ToBuf(window.DEFAULT_WORKBOOK.base64), window.DEFAULT_WORKBOOK.name, 'bundled');
   });
+  const FRAMED = (() => { try { return window.self !== window.top; } catch (e) { return true; } })();
+  if (FRAMED) $('#printBtn').hidden = true; // print & downloads are blocked inside embedded previews
   $('#printBtn').addEventListener('click', () => window.print());
 
   // ---------- tabs & filters ----------
@@ -370,7 +372,7 @@
           ${STAGE_ORDER.filter((s) => counts[s]).map((s) => `<button class="chip" data-stage="${esc(s)}" aria-pressed="${ps.stage === s}">${esc(s)}<b>${counts[s]}</b></button>`).join('')}
         </div>
         <span style="flex:1"></span>
-        <button class="btn" id="csvBtn">Download CSV</button>
+        <button class="btn" id="csvBtn">${FRAMED ? 'Copy as CSV' : 'Download CSV'}</button>
       </div>
       <div class="table-wrap"><table>
         <thead><tr>${PO_COLS.map(([k, l, , c]) => `<th class="sortable ${c || ''}" data-sort="${k}">${esc(l)} <span class="arrow">${ps.sort === k ? (ps.dir > 0 ? '▲' : '▼') : ''}</span></th>`).join('')}</tr></thead>
