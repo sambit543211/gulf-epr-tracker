@@ -483,7 +483,9 @@
       const raw = w.status || sd.status || '';
       const kind = STATUS_FILED.test(raw) ? 'filed' : STATUS_WAIT.test(raw) ? 'awaited' : to <= asOf ? 'awaited' : 'upcoming';
       const when = asOf >= from && asOf < to ? 'current' : to <= asOf ? 'past' : 'future';
-      return { fy, n: i + 1, liability, fulfilled: w.fulfilled != null ? w.fulfilled : sd.fulfilled != null ? sd.fulfilled : null,
+      const assumed = w.fulfilled == null && sd.fulfilled == null && !!sd.fulfilledAssumed && kind === 'filed' && liability != null;
+      return { fy, n: i + 1, liability, fulfilled: w.fulfilled != null ? w.fulfilled : sd.fulfilled != null ? sd.fulfilled : assumed ? liability : null, assumed,
+        genuine: sd.genuine != null ? sd.genuine : null, coBranded: sd.coBranded != null ? sd.coBranded : null,
         secured, transferred, kind, when, filedOn: w.filedOn || null, daysLeft: when === 'current' ? daysBetween(asOf, to) : null };
     });
   }
@@ -898,6 +900,8 @@
     const hRange = H === 1 ? ys[0].fy : `${ys[0].fy} to ${ys[H - 1].fy}`;
     const yrWord = (k) => `${k} year${k === 1 ? '' : 's'}`;
     const missingYearSplit = N && !ys.some((y) => y.liability != null);
+    const lk = ys.filter((y) => y.liability);
+    const growth = lk.length >= 2 ? `${mt(lk[0].liability, 0)} in ${lk[0].fy} rising to ${mt(lk[lk.length - 1].liability, 0)} in ${lk[lk.length - 1].fy}, about ${Math.round(lk[lk.length - 1].liability / lk[0].liability)}x` : '';
 
     // OEM rows, liability over the chosen years where a year split exists
     const rows = (L ? L.rows : []).map((r) => {
@@ -916,13 +920,14 @@
       const out = y.n > H;
       const done = y.kind === 'filed' ? y.fulfilled : y.secured;
       const p = y.liability && done != null ? pct(done, y.liability) : null;
-      const doneLabel = y.kind === 'filed' ? 'Credits filed' : y.when === 'future' ? 'Secured early' : 'Secured so far';
+      const doneLabel = y.kind === 'filed' ? (y.assumed ? 'Filed, taken as met' : 'Credits filed') : y.when === 'future' ? 'Secured early' : 'Secured so far';
       return `<div class="card yr-card k-${y.kind}${out ? ' out' : ''}${y.when === 'current' ? ' now' : ''}">
         <div class="yr-top"><span class="yr-n">Year ${y.n}</span>${yearPill(y)}</div>
         <div class="yr-fy">${esc(fyFull(y.fy))}</div>
         <div class="yr-tag">${yearTag(y)}${y.daysLeft != null ? ` · ${y.daysLeft} days left` : ''}${y.filedOn ? ` · filed ${fdate(y.filedOn)}` : ''}</div>
         <dl class="yr-facts"><div><dt>Liability</dt><dd>${y.liability != null ? mt(y.liability, 0) : '<span class="muted">awaited</span>'}</dd></div>
           <div><dt>${doneLabel}</dt><dd>${done != null ? mt(done, 0) : '<span class="muted">not in data</span>'}</dd></div></dl>
+        ${y.genuine != null ? `<div class="yr-mix muted small">Genuine ${mt(y.genuine, 0)} · Co-branded ${mt(y.coBranded, 0)}</div>` : ''}
         ${p != null ? `<div class="meter" role="img" aria-label="${p}% of the year's liability"><span style="width:${Math.min(100, p)}%;background:${y.kind === 'filed' ? 'var(--good)' : 'var(--orange)'}"></span></div><div class="yr-pct">${p}% of liability</div>` : ''}
       </div>`;
     };
@@ -933,7 +938,7 @@
         <div class="big">${filed}<small>of ${N} years filed</small></div>
         <div class="line">${cur ? `<b>${esc(fyFull(cur.fy))}</b> is open: ${mt(cur.secured, 0)} of EPR credits secured${cur.liability ? ` against a ${mt(cur.liability, 0)} liability (<b>${pct(cur.secured, cur.liability)}%</b>)` : ' so far'}, ${cur.daysLeft} days to the year end.` : 'No EPR year is open right now.'}</div>
         <div class="track" role="img" aria-label="${filed} of ${N} years filed"><i style="width:${N ? (filed / N) * 100 : 0}%"></i></div>
-        <div class="legs"><div>Liability, ${yrWord(N)}<b>${total ? mt(total, 0) : N && ys.every((y) => y.liability != null) ? mt(sum(ys, (y) => y.liability), 0) : '–'}</b></div><div>Filed so far<b>${filedKnown && filed ? mt(sum(ys.filter((y) => y.kind === 'filed'), (y) => y.fulfilled), 0) : filed ? yrWord(filed) : '–'}</b></div></div>
+        <div class="legs"><div>${L && L.companyTotal ? 'OEM liability' : 'Liability'}, ${yrWord(N)}<b>${total ? mt(total, 0) : N && ys.every((y) => y.liability != null) ? mt(sum(ys, (y) => y.liability), 0) : '–'}</b></div><div>Filed so far<b>${filedKnown && filed ? mt(sum(ys.filter((y) => y.kind === 'filed'), (y) => y.fulfilled), 0) : filed ? yrWord(filed) : '–'}</b></div></div>
       </div>
 
       <div class="section">
@@ -948,7 +953,7 @@
         ${kpi('Still to cover', gap != null ? mt(gap, 0) : '–', gap != null ? `${pct(hLiab - gap, hLiab)}% of the liability in view is covered` : 'Needs year-wise liability and filed quantities', gap != null ? pct(hLiab - gap, hLiab) : null)}
       </div>
 
-      <h2 class="section-title">Year by year</h2>
+      <h2 class="section-title">Year by year${growth ? ` <small>${esc(growth)}</small>` : ''}</h2>
       <div class="yr-grid section">${ys.map(yearCard).join('')}</div>
       ${missingYearSplit ? `<div class="card note-card section small"><b>Year-wise liability not loaded yet.</b> The figures here are the ${yrWord(N)} total. Add the liability for each year (one column per FY, or a <code>FY | Liability (MT) | Fulfilled (MT) | Status</code> table) and every number on this page slices by year.</div>` : ''}
 
@@ -958,11 +963,12 @@
           <div class="oem-val">${mt(r.liab, 0)}<span class="muted small"> · ${pct(r.liab, !split && total ? Math.max(total, oemTotal) : oemTotal)}%</span></div>
           <span class="hbar"><span style="width:${(r.liab / maxL) * 100}%"></span></span></div>`).join('')}
         ${!split && total && total - oemTotal > 1 ? `<div class="oem-row other"><div class="oem-name">Not linked to a named OEM</div><div class="oem-val">${mt(total - oemTotal, 0)}<span class="muted small"> · ${pct(total - oemTotal, total)}% of all</span></div></div>` : ''}
-        <div class="oem-row total"><div class="oem-name">Total</div><div class="oem-val">${mt(!split && total ? Math.max(total, oemTotal) : oemTotal, 0)}</div></div></div>` : ''}
+        <div class="oem-row total"><div class="oem-name">Total${L && L.oemCount ? ` <span class="muted small">· ${L.oemCount} OEMs</span>` : ''}</div><div class="oem-val">${mt(!split && total ? Math.max(total, oemTotal) : oemTotal, 0)}</div></div></div>
+      ${L && L.companyTotal && split ? `<p class="muted small section">This page covers liability tied to OEM supply, ${mt(total, 0)} over ${yrWord(N)}. ${esc(L.companyTotalSource || 'Company figures')} puts Gulf's full EPR liability at ${mt(L.companyTotal, 0)}.</p>` : ''}` : ''}
 
       <details class="card section explain"><summary>What is EPR, and what do these numbers mean?</summary>
         <p>Under India's used-oil EPR rules, Gulf as a producer of lubricants must make sure a set quantity of used oil is re-refined every financial year. It proves this with EPR certificates bought from registered re-refiners and reports them in an annual return to CPCB.</p>
-        <p><b>Liability</b> is the quantity Gulf must cover in a year. <b>Filed</b> means that year's return is in. <b>Secured</b> counts EPR credits committed on RRBO POs and used-oil collections dated in that year; <b>transferred</b> credits are already in Gulf's account. Liability source: ${esc(L ? L.source : 'workbook')}.</p>
+        <p><b>Liability</b> is the quantity Gulf must cover in a year: a share of the eligible oil sold two years earlier, rising from 5% to 10% to 20%. <b>Genuine</b> is oil sold under the OEM's brand; <b>co-branded</b> carries both names. <b>Filed</b> means that year's return is in; until filed quantities are added, a filed year is taken as met in full. <b>Secured</b> counts EPR credits committed on RRBO POs and used-oil collections dated in that year; <b>transferred</b> credits are already in Gulf's account. Liability source: ${esc(L ? L.source : 'workbook')}.</p>
       </details>
 
       ${unmatched.length && rows.length ? `<details class="card section explain"><summary>${unmatched.length} collection${unmatched.length === 1 ? '' : 's'} not matched to an OEM</summary>

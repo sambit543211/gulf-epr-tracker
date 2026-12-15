@@ -540,3 +540,4 @@ ol.timeline li b { color: var(--text-primary); }
   .yr-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @media print { .yr-card.out { opacity: 1; } }
+.yr-mix { margin-top: 6px; line-height: 1.3; }
