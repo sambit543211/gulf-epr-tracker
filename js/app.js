@@ -14,6 +14,7 @@
     model: null, source: 'bundled', tab: 'summary',
     filters: { plant: '', refiner: '', month: '' },
     po: { stage: '', q: '', sort: 'poDate', dir: -1, scope: 'month' },
+    oem: { years: 0 }, // 0 = all years in the liability period
   };
 
   // ---------- formatting ----------
@@ -136,7 +137,7 @@
   function setTab(tab) {
     state.tab = tab;
     document.querySelectorAll('#tabs button').forEach((x) => x.setAttribute('aria-selected', String(x.dataset.tab === tab)));
-    const inMore = ['consumption', 'oem', 'checks'].includes(tab);
+    const inMore = ['consumption', 'collection', 'checks'].includes(tab);
     document.querySelectorAll('#bottomnav button, #moreSheet button[data-tab]').forEach((x) => {
       const on = x.dataset.tab === tab || (x.dataset.tab === 'more' && inMore);
       if (on) x.setAttribute('aria-current', 'page'); else x.removeAttribute('aria-current');
@@ -409,6 +410,7 @@
 
     const rp = pct(realised, committed);
     root.innerHTML = `
+      ${complianceStrip()}
       <div class="home-top section">
         <div class="pulse">
           <div class="eyebrow">Savings on POs raised in ${esc(monthLabel())}${state.filters.plant ? ' · ' + esc(state.filters.plant) : ''}</div>
@@ -446,29 +448,62 @@
         </div>
       </div>
 
-      <div class="grid g-2 section">
+      <div class="section">
         ${refs.length ? chartCard('chRef', 'Savings by re-refiner', `Committed net savings on POs raised in ${esc(monthLabel())} (₹ lakh)`, refs.map((o) => o.name), [
           { label: 'Realised', color: '--series-1', data: refs.map((o) => o.r) }, { label: 'Pending realisation', color: '--series-2', data: refs.map((o) => o.p) }], { stacked: true, unit: 'L', horizontal: true }) : ''}
-        ${eprMeterCard()}
       </div>`;
   }
 
-  /** EPR credits secured so far against the OEM liability, when liability figures are available. */
-  function eprMeterCard() {
-    const m = state.model, L = m.oemLiability;
-    const fromPOs = sum(m.procurement.filter((r) => !r.cancelled), (r) => r.eprCommitted);
-    const fromColl = sum(m.collections, (c) => c.eprCommitted);
-    const transferred = sum(m.procurement, (r) => Math.min(r.eprTransferred, r.eprCommitted)) + sum(m.collections, (c) => c.eprTransferred);
-    const secured = fromPOs + fromColl;
-    if (!L) return `<div class="card"><h3>EPR credits secured</h3><p class="hint">All POs and collections to date</p>
-      <div class="grid g-mini">${miniStat('Committed', mt(secured, 0))}${miniStat('Transferred', mt(transferred, 0))}</div>
-      <p class="small muted">Add an OEM liability table to the workbook to compare these with the EPR obligation. See the OEM Liability tab.</p></div>`;
-    const total = L.total || sum(L.rows, (r) => r.liability);
-    return `<div class="card tile" data-goto="oem" tabindex="0" role="link"><h3>EPR credits secured vs liability</h3><p class="hint">All POs and collections to date, against ${esc(L.periodLabel || 'the EPR liability')}</p>
-      <div class="meter-label"><span>Committed <b>${mt(secured, 0)}</b> · transferred <b>${mt(transferred, 0)}</b></span><span>${inr(secured / total * 100, 1)}% of ${mt(total, 0)}</span></div>
-      <div class="cap-meter"><div class="fill" style="width:${Math.min(100, secured / total * 100)}%;background:var(--series-2)"></div><div class="fill" style="width:${Math.min(100, transferred / total * 100)}%;background:var(--series-1)"></div></div>
-      <div class="legend" style="margin-top:6px"><span><i class="swatch" style="background:var(--series-1)"></i>Transferred</span><span><i class="swatch" style="background:var(--series-2)"></i>Committed, not yet transferred</span></div>
-      <p class="small muted">Liability figures: ${esc(L.source)}.</p></div>`;
+  // ---------- EPR compliance model (shared by Home and the Compliance view) ----------
+  const fyOf = (d) => { if (!d) return null; const y = d.getUTCMonth() >= 3 ? d.getUTCFullYear() : d.getUTCFullYear() - 1; return 'FY' + String(y % 100).padStart(2, '0') + '-' + String((y + 1) % 100).padStart(2, '0'); };
+  const fyRange = (fy) => { const y = EPRParser.fyStart(fy); return [Date.UTC(y, 3, 1), Date.UTC(y + 1, 3, 1)]; };
+  const STATUS_FILED = /filed|submitted|complete|closed|done/i, STATUS_WAIT = /await|pending|due|open|in progress/i;
+
+  /** One entry per EPR year: liability, credits filed (closed years) or secured so far (open years), filing status. */
+  function eprYears() {
+    const m = state.model, L = m.oemLiability || { rows: [] }, seed = (window.OEM_LIABILITY_SEED && window.OEM_LIABILITY_SEED.years) || [];
+    const wb = m.eprYears || [];
+    let fys = [...new Set([...wb.map((y) => y.fy), ...(L.yearList || []), ...(L.years || seed).map((y) => y.fy)])].filter(Boolean);
+    if (!fys.length && L.periodLabel) {
+      const all = (L.periodLabel.match(/FY\s?\d{2}[-–]\d{2}/gi) || []).map(EPRParser.fyLabel).filter(Boolean);
+      if (all.length >= 2) for (let y = EPRParser.fyStart(all[0]); y <= EPRParser.fyStart(all[all.length - 1]); y++) fys.push('FY' + String(y % 100).padStart(2, '0') + '-' + String((y + 1) % 100).padStart(2, '0'));
+    }
+    fys.sort((a, b) => EPRParser.fyStart(a) - EPRParser.fyStart(b));
+    const asOf = m.asOf.getTime();
+    return fys.map((fy, i) => {
+      const w = wb.find((y) => y.fy === fy) || {}, sd = (L.years || seed).find((y) => y.fy === fy) || {};
+      const withYear = L.rows.filter((r) => r.byYear && r.byYear[fy] != null);
+      const liability = w.liability != null ? w.liability : withYear.length ? sum(withYear, (r) => r.byYear[fy]) : sd.liability != null ? sd.liability : null;
+      const [from, to] = fyRange(fy);
+      const inFy = (d) => d != null && d >= from && d < to;
+      const pos = m.procurement.filter((r) => !r.cancelled && inFy(r.poDate ? r.poDate.getTime() : null));
+      const cols = m.collections.filter((c) => inFy(c.date ? c.date.getTime() : c.month));
+      const secured = sum(pos, (r) => r.eprCommitted) + sum(cols, (c) => c.eprCommitted);
+      const transferred = sum(pos, (r) => Math.min(r.eprTransferred, r.eprCommitted)) + sum(cols, (c) => c.eprTransferred);
+      const raw = w.status || sd.status || '';
+      const kind = STATUS_FILED.test(raw) ? 'filed' : STATUS_WAIT.test(raw) ? 'awaited' : to <= asOf ? 'awaited' : 'upcoming';
+      const when = asOf >= from && asOf < to ? 'current' : to <= asOf ? 'past' : 'future';
+      return { fy, n: i + 1, liability, fulfilled: w.fulfilled != null ? w.fulfilled : sd.fulfilled != null ? sd.fulfilled : null,
+        secured, transferred, kind, when, filedOn: w.filedOn || null, daysLeft: when === 'current' ? daysBetween(asOf, to) : null };
+    });
+  }
+  const yearPill = (y) => (y.kind === 'filed' ? pill('good', 'Filed') : y.kind === 'awaited' ? pill('warning', 'Filing awaited') : pill('neutral', 'Upcoming'));
+  const yearTag = (y) => (y.when === 'current' ? 'Current year' : y.when === 'future' ? 'Ahead' : 'Closed');
+  const fyFull = (fy) => fy.replace(/^FY(\d{2})-(\d{2})$/, 'FY 20$1-$2');
+
+  /** Home: the leadership answer in one card. Years filed, the open year's progress, tap for detail. */
+  function complianceStrip() {
+    if (!state.model.oemLiability && !(state.model.eprYears || []).length) return '';
+    const ys = eprYears();
+    if (!ys.length) return '';
+    const filed = ys.filter((y) => y.kind === 'filed').length, cur = ys.find((y) => y.when === 'current');
+    const curLine = cur ? (cur.liability ? `<b>${fyFull(cur.fy)}</b>: ${mt(cur.secured, 0)} of ${mt(cur.liability, 0)} secured (${pct(cur.secured, cur.liability)}%) · ${cur.daysLeft} days left`
+      : `<b>${fyFull(cur.fy)}</b>: ${mt(cur.secured, 0)} of EPR credits secured so far · ${cur.daysLeft} days left in the year`) : '';
+    return `<div class="card comp-strip tile section" data-goto="oem" tabindex="0" role="link">
+      <div class="comp-head"><div><div class="label">EPR compliance</div><div class="comp-big">${filed} of ${ys.length} <span>years filed</span></div></div>
+        <div class="yr-dots">${ys.map((y) => `<span class="yr-dot k-${y.kind}${y.when === 'current' ? ' now' : ''}" title="${esc(y.fy)}: ${y.kind}"><i aria-hidden="true">${y.kind === 'filed' ? '✓' : y.n}</i><small>${esc(y.fy.slice(2))}</small></span>`).join('')}</div></div>
+      ${cur ? `<p class="small" style="margin:8px 0 0">${curLine}</p>${cur.liability ? `<div class="meter"><span style="width:${Math.min(100, pct(cur.secured, cur.liability))}%;background:var(--orange)"></span></div>` : ''}` : ''}
+    </div>`;
   }
 
   // ---------- 2. Sourcing (POs) ----------
@@ -841,43 +876,100 @@
   }
   function renderOem() {
     const m = state.model, L = m.oemLiability;
-    if (!L) {
-      root.innerHTML = `<div class="card note-card section"><h3>No OEM liability figures in the workbook yet</h3>
-        <p>To track EPR liability by OEM, add a table to the workbook with the headings <code>OEM | Liability (MT)</code> (and optionally <code>Period</code>), one row per OEM, then upload it. The tracker then matches used-oil collections to each OEM by name and shows how much of each liability is covered.</p></div>`;
+    const ys = eprYears();
+    if (!L && !ys.length) {
+      root.innerHTML = `<div class="card note-card section"><h3>No EPR liability figures in the workbook yet</h3>
+        <p>Add a table with the headings <code>OEM | FY24-25 | FY25-26 | FY26-27 | FY27-28</code> (liability in MT, one row per OEM), and optionally a year table <code>FY | Liability (MT) | Fulfilled (MT) | Status</code>, then upload the workbook.</p></div>`;
       return;
     }
-    const rows = L.rows.map((r) => {
+    const N = ys.length;
+    let H = state.oem.years || N; if (H > N) H = N;
+    const inH = ys.slice(0, H);
+    const allLiabKnown = inH.every((y) => y.liability != null);
+    const total = L ? (L.total || sum(L.rows, (r) => r.liability)) : null;
+    const hLiab = allLiabKnown ? sum(inH, (y) => y.liability) : H === N && total ? total : null;
+    const filedYs = inH.filter((y) => y.kind === 'filed'), openYs = inH.filter((y) => y.kind !== 'filed');
+    const filedKnown = filedYs.every((y) => y.fulfilled != null);
+    const complied = sum(filedYs, (y) => y.fulfilled), secured = sum(openYs, (y) => y.secured);
+    const gap = allLiabKnown && filedKnown ? sum(inH, (y) => Math.max(0, y.liability - (y.kind === 'filed' ? y.fulfilled : y.secured))) : null;
+    const cur = ys.find((y) => y.when === 'current');
+    const filed = ys.filter((y) => y.kind === 'filed').length;
+    const range = N ? `${ys[0].fy} to ${ys[N - 1].fy}` : '';
+    const hRange = H === 1 ? ys[0].fy : `${ys[0].fy} to ${ys[H - 1].fy}`;
+    const yrWord = (k) => `${k} year${k === 1 ? '' : 's'}`;
+    const missingYearSplit = N && !ys.some((y) => y.liability != null);
+
+    // OEM rows, liability over the chosen years where a year split exists
+    const rows = (L ? L.rows : []).map((r) => {
+      const hasSplit = r.byYear && Object.keys(r.byYear).length;
+      const liab = hasSplit ? sum(inH, (y) => r.byYear[y.fy]) : r.liability;
       const coll = r.other ? [] : m.collections.filter((c) => matchOem(r.oem, c.source));
-      return { ...r, coll, collected: sum(coll, (c) => c.usedOilMT), eprC: sum(coll, (c) => c.eprCommitted), eprT: sum(coll, (c) => c.eprTransferred) };
-    });
-    const total = L.total || sum(rows, (r) => r.liability);
-    const oemLinked = L.oemLinked || sum(rows, (r) => r.liability);
+      return { ...r, liab, hasSplit, coll, collected: sum(coll, (c) => c.usedOilMT), eprC: sum(coll, (c) => c.eprCommitted) };
+    }).sort((a, b) => (!!a.other - !!b.other) || (b.liab - a.liab));
+    const oemTotal = sum(rows, (r) => r.liab);
+    const maxL = Math.max(...rows.map((r) => r.liab), 1);
+    const split = rows.some((r) => r.hasSplit);
     const matchedIds = new Set(rows.flatMap((r) => r.coll.map((c) => c.id)));
     const unmatched = m.collections.filter((c) => !matchedIds.has(c.id));
-    const fromPOs = sum(m.procurement.filter((r) => !r.cancelled), (r) => r.eprCommitted);
-    const fromColl = sum(m.collections, (c) => c.eprCommitted);
-    const status = (r) => (r.other ? pill('neutral', 'Not itemised') : r.collected > 0 ? pill('info', 'Collecting') : pill('neutral', 'No collections recorded'));
-    const maxL = Math.max(...rows.map((r) => r.liability), 1);
+
+    const yearCard = (y) => {
+      const out = y.n > H;
+      const done = y.kind === 'filed' ? y.fulfilled : y.secured;
+      const p = y.liability && done != null ? pct(done, y.liability) : null;
+      const doneLabel = y.kind === 'filed' ? 'Credits filed' : y.when === 'future' ? 'Secured early' : 'Secured so far';
+      return `<div class="card yr-card k-${y.kind}${out ? ' out' : ''}${y.when === 'current' ? ' now' : ''}">
+        <div class="yr-top"><span class="yr-n">Year ${y.n}</span>${yearPill(y)}</div>
+        <div class="yr-fy">${esc(fyFull(y.fy))}</div>
+        <div class="yr-tag">${yearTag(y)}${y.daysLeft != null ? ` · ${y.daysLeft} days left` : ''}${y.filedOn ? ` · filed ${fdate(y.filedOn)}` : ''}</div>
+        <dl class="yr-facts"><div><dt>Liability</dt><dd>${y.liability != null ? mt(y.liability, 0) : '<span class="muted">awaited</span>'}</dd></div>
+          <div><dt>${doneLabel}</dt><dd>${done != null ? mt(done, 0) : '<span class="muted">not in data</span>'}</dd></div></dl>
+        ${p != null ? `<div class="meter" role="img" aria-label="${p}% of the year's liability"><span style="width:${Math.min(100, p)}%;background:${y.kind === 'filed' ? 'var(--good)' : 'var(--orange)'}"></span></div><div class="yr-pct">${p}% of liability</div>` : ''}
+      </div>`;
+    };
 
     root.innerHTML = `
-      <div class="card note-card section small">Liability figures: <b>${esc(L.source)}</b>${L.periodLabel ? ' · ' + esc(L.periodLabel) : ''}. Collected volumes and EPR credits come from the workbook's collection journal, matched to each OEM by name.${L.seed ? ' To use newer numbers, add an <code>OEM | Liability (MT)</code> table to the workbook and upload it; it replaces these.' : ''}</div>
-      <div class="grid g-kpi section">
-        ${kpi('Total EPR liability', mt(total, 0), esc(L.periodLabel || 'all OEMs'))}
-        ${kpi('Linked to OEMs', mt(oemLinked, 0), `${pct(oemLinked, total)}% of total liability`)}
-        ${kpi('Used oil collected from these OEMs', mt(sum(rows, (r) => r.collected), 1), `${matchedIds.size} pickup${matchedIds.size === 1 ? '' : 's'} matched`)}
-        ${kpi('EPR credits secured (all sources)', mt(fromPOs + fromColl, 0), `${inr((fromPOs + fromColl) / total * 100, 1)}% of total liability · POs ${mt(fromPOs, 0)} + collections ${mt(fromColl, 0)}`, (fromPOs + fromColl) / total * 100)}
+      <div class="pulse section comp-hero">
+        <div class="eyebrow">EPR compliance · ${esc(range)}</div>
+        <div class="big">${filed}<small>of ${N} years filed</small></div>
+        <div class="line">${cur ? `<b>${esc(fyFull(cur.fy))}</b> is open: ${mt(cur.secured, 0)} of EPR credits secured${cur.liability ? ` against a ${mt(cur.liability, 0)} liability (<b>${pct(cur.secured, cur.liability)}%</b>)` : ' so far'}, ${cur.daysLeft} days to the year end.` : 'No EPR year is open right now.'}</div>
+        <div class="track" role="img" aria-label="${filed} of ${N} years filed"><i style="width:${N ? (filed / N) * 100 : 0}%"></i></div>
+        <div class="legs"><div>Liability, ${yrWord(N)}<b>${total ? mt(total, 0) : N && ys.every((y) => y.liability != null) ? mt(sum(ys, (y) => y.liability), 0) : '–'}</b></div><div>Filed so far<b>${filedKnown && filed ? mt(sum(ys.filter((y) => y.kind === 'filed'), (y) => y.fulfilled), 0) : filed ? yrWord(filed) : '–'}</b></div></div>
       </div>
-      <h2 class="section-title">Liability by OEM <small>largest first</small></h2>
-      <div class="table-wrap section"><table><thead><tr><th>OEM</th><th class="n">Liability (MT)</th><th class="no-mobile"></th><th class="n">Share</th><th class="n">Used oil collected (MT)</th><th class="n">EPR committed (MT)</th><th class="n">EPR transferred (MT)</th><th class="n">Coverage</th><th>Status</th></tr></thead>
-        <tbody>${rows.map((r) => `<tr><td>${esc(r.oem)}${r.coll.length ? `<div class="muted small">${r.coll.map((c) => esc(c.id)).join(', ')}</div>` : ''}</td><td class="n">${inr(r.liability, 1)}</td>
-          <td class="no-mobile" style="min-width:140px"><span class="hbar"><span style="width:${(r.liability / maxL) * 100}%"></span></span></td><td class="n">${pct(r.liability, total)}%</td>
-          <td class="n">${r.other ? '–' : inr(r.collected, 2)}</td><td class="n">${r.other ? '–' : inr(r.eprC, 2)}</td><td class="n">${r.other ? '–' : inr(r.eprT, 2)}</td><td class="n">${r.other ? '–' : inr(r.eprC / r.liability * 100, 2) + '%'}</td><td>${status(r)}</td></tr>`).join('')}</tbody>
-        <tfoot><tr><td>Total</td><td class="n">${inr(sum(rows, (r) => r.liability), 1)}</td><td class="no-mobile"></td><td></td><td class="n">${inr(sum(rows, (r) => r.collected), 2)}</td><td class="n">${inr(sum(rows, (r) => r.eprC), 2)}</td><td class="n">${inr(sum(rows, (r) => r.eprT), 2)}</td><td></td><td></td></tr></tfoot></table></div>
-      <p class="muted small">Coverage = EPR credits committed from that OEM's collections ÷ its liability. Credits bought through RRBO POs are not tied to one OEM, so they count only in the total above.</p>
-      ${unmatched.length ? `<h2 class="section-title">Collections not matched to an OEM <small>workshops, dealers and other sources</small></h2>
-      <div class="table-wrap section"><table><thead><tr><th>ID</th><th>Source</th><th>Re-refiner</th><th class="n">Used oil (MT)</th><th class="n">EPR committed (MT)</th></tr></thead>
-        <tbody>${unmatched.map((c) => `<tr><td>${esc(c.id)}</td><td>${esc(c.source)}</td><td>${esc(c.refiner)}</td><td class="n">${inr(c.usedOilMT, 2)}</td><td class="n">${inr(c.eprCommitted, 2)}</td></tr>`).join('')}</tbody>
-        <tfoot><tr><td colspan="3">Total</td><td class="n">${inr(sum(unmatched, (c) => c.usedOilMT), 2)}</td><td class="n">${inr(sum(unmatched, (c) => c.eprCommitted), 2)}</td></tr></tfoot></table></div>` : ''}`;
+
+      <div class="section">
+        <div class="slicer-head"><h2 class="sub-title">How many years to look at</h2><span class="muted small">${esc(hRange)}</span></div>
+        <div class="seg" role="group" aria-label="Years in view">${ys.map((y) => `<button class="chip" data-years="${y.n}" aria-pressed="${y.n === H}">${y.n} yr${y.n > 1 ? 's' : ''}<small>${esc(y.fy.slice(2))}</small></button>`).join('')}</div>
+      </div>
+
+      <div class="grid g-kpi section">
+        ${kpi(`Liability, ${yrWord(H)}`, hLiab != null ? mt(hLiab, 0) : '–', hLiab != null ? esc(hRange) : 'Year-wise figures awaited')}
+        ${kpi('Filed and complied', filedYs.length ? (filedKnown ? mt(complied, 0) : yrWord(filedYs.length)) : '–', filedYs.length ? (filedKnown && hLiab ? `${pct(complied, hLiab)}% of the liability in view` : filedYs.map((y) => y.fy).join(', ') + (filedKnown ? '' : ' · quantity not in data')) : 'No filed year in view')}
+        ${kpi('Secured for open years', mt(secured, 0), openYs.length ? `${openYs.map((y) => y.fy).join(', ')} · by PO and pickup date` : 'No open year in view', hLiab && openYs.every((y) => y.liability != null) ? pct(secured, sum(openYs, (y) => y.liability)) : null)}
+        ${kpi('Still to cover', gap != null ? mt(gap, 0) : '–', gap != null ? `${pct(hLiab - gap, hLiab)}% of the liability in view is covered` : 'Needs year-wise liability and filed quantities', gap != null ? pct(hLiab - gap, hLiab) : null)}
+      </div>
+
+      <h2 class="section-title">Year by year</h2>
+      <div class="yr-grid section">${ys.map(yearCard).join('')}</div>
+      ${missingYearSplit ? `<div class="card note-card section small"><b>Year-wise liability not loaded yet.</b> The figures here are the ${yrWord(N)} total. Add the liability for each year (one column per FY, or a <code>FY | Liability (MT) | Fulfilled (MT) | Status</code> table) and every number on this page slices by year.</div>` : ''}
+
+      ${rows.length ? `<h2 class="section-title">Liability by OEM <small>${split ? esc(hRange) : `${esc(L.periodLabel || yrWord(N) + ' total')}, not split by year`}</small></h2>
+      <div class="card section oem-list">${rows.map((r) => `<div class="oem-row${r.other ? ' other' : ''}">
+          <div class="oem-name">${esc(r.oem)}${r.coll.length ? `<span class="muted small"> · ${mt(r.collected, 1)} used oil collected</span>` : ''}</div>
+          <div class="oem-val">${mt(r.liab, 0)}<span class="muted small"> · ${pct(r.liab, !split && total ? Math.max(total, oemTotal) : oemTotal)}%</span></div>
+          <span class="hbar"><span style="width:${(r.liab / maxL) * 100}%"></span></span></div>`).join('')}
+        ${!split && total && total - oemTotal > 1 ? `<div class="oem-row other"><div class="oem-name">Not linked to a named OEM</div><div class="oem-val">${mt(total - oemTotal, 0)}<span class="muted small"> · ${pct(total - oemTotal, total)}% of all</span></div></div>` : ''}
+        <div class="oem-row total"><div class="oem-name">Total</div><div class="oem-val">${mt(!split && total ? Math.max(total, oemTotal) : oemTotal, 0)}</div></div></div>` : ''}
+
+      <details class="card section explain"><summary>What is EPR, and what do these numbers mean?</summary>
+        <p>Under India's used-oil EPR rules, Gulf as a producer of lubricants must make sure a set quantity of used oil is re-refined every financial year. It proves this with EPR certificates bought from registered re-refiners and reports them in an annual return to CPCB.</p>
+        <p><b>Liability</b> is the quantity Gulf must cover in a year. <b>Filed</b> means that year's return is in. <b>Secured</b> counts EPR credits committed on RRBO POs and used-oil collections dated in that year; <b>transferred</b> credits are already in Gulf's account. Liability source: ${esc(L ? L.source : 'workbook')}.</p>
+      </details>
+
+      ${unmatched.length && rows.length ? `<details class="card section explain"><summary>${unmatched.length} collection${unmatched.length === 1 ? '' : 's'} not matched to an OEM</summary>
+        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Source</th><th>Re-refiner</th><th class="n">Used oil (MT)</th><th class="n">EPR committed (MT)</th></tr></thead>
+        <tbody>${unmatched.map((c) => `<tr><td>${esc(c.id)}</td><td>${esc(c.source)}</td><td>${esc(c.refiner)}</td><td class="n">${inr(c.usedOilMT, 2)}</td><td class="n">${inr(c.eprCommitted, 2)}</td></tr>`).join('')}</tbody></table></div></details>` : ''}`;
+
+    root.querySelectorAll('[data-years]').forEach((b) => b.addEventListener('click', () => { state.oem.years = Number(b.dataset.years); render(); }));
   }
 
   // ---------- 7. Data checks ----------
@@ -916,7 +1008,7 @@
   // ---------- render ----------
   const VIEWS = {
     summary: ['Summary', renderSummary], sourcing: ['Sourcing (POs)', renderSourcing], plant: ['Plant Capacity', renderPlant],
-    consumption: ['Consumption', renderConsumption], collection: ['Collection', renderCollection], oem: ['OEM Liability', renderOem], checks: ['Data Checks', renderChecks],
+    consumption: ['Consumption', renderConsumption], collection: ['Collection', renderCollection], oem: ['EPR Compliance', renderOem], checks: ['Data Checks', renderChecks],
   };
   function render() {
     if (!state.model) return;

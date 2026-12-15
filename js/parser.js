@@ -289,13 +289,86 @@
     return out;
   }
 
-  /** Optional OEM EPR liability table: OEM | Liability (MT) [| Period]. */
+  /** "FY24-25", "FY 2024-25", "2024-25", "FY2025" style labels -> canonical "FY24-25" (null if not a year). */
+  function fyLabel(v) {
+    const t = str(v).replace(/\s+/g, '').toUpperCase();
+    let m = t.match(/^(?:FY)?(?:20)?(\d{2})[-\/–](?:20)?(\d{2})$/);
+    if (m && (+m[2] === (+m[1] + 1) % 100)) return 'FY' + m[1] + '-' + m[2];
+    m = t.match(/^FY(?:20)?(\d{2})$/); // FY25 = FY24-25
+    if (m) { const b = +m[1]; return 'FY' + String((b + 99) % 100).padStart(2, '0') + '-' + m[1]; }
+    return null;
+  }
+  const fyStart = (fy) => 2000 + Number(fy.slice(2, 4));
+
+  /** Scan for a header row that has "OEM" and one or more financial-year columns (wide liability table). */
+  function findWideOemTable(wb) {
+    for (const name of wb.SheetNames) {
+      const rows = sheetRows(wb.Sheets[name]);
+      for (let r = 0; r < Math.min(rows.length, 80); r++) {
+        const row = rows[r] || [];
+        const c0 = row.map(norm).indexOf(norm('OEM'));
+        if (c0 < 0) continue;
+        const fyCols = {};
+        for (let c = c0 + 1; c < row.length; c++) { const fy = fyLabel(row[c]); if (fy) fyCols[fy] = c; }
+        if (Object.keys(fyCols).length) return { sheet: name, rows, headerRow: r, c0, fyCols };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Optional OEM EPR liability, in any of these shapes:
+   *   OEM | Liability (MT) [| Period]            one figure per OEM
+   *   OEM | FY | Liability (MT)                  one row per OEM per year
+   *   OEM | FY24-25 | FY25-26 | FY26-27 | ...    one column per year
+   */
   function parseOemLiability(wb) {
+    const wide = findWideOemTable(wb);
+    if (wide) {
+      const rows = [];
+      let blanks = 0;
+      for (let r = wide.headerRow + 1; r < wide.rows.length; r++) {
+        const row = wide.rows[r] || [];
+        const oem = str(row[wide.c0]);
+        if (!oem) { if (++blanks > 3) break; continue; }
+        blanks = 0;
+        if (/^total$/i.test(oem)) continue;
+        const byYear = {};
+        Object.entries(wide.fyCols).forEach(([fy, c]) => { const v = num(row[c]); if (v != null) byYear[fy] = v; });
+        rows.push({ oem, byYear, liability: Object.values(byYear).reduce((a, b) => a + b, 0), other: /other/i.test(oem) });
+      }
+      if (rows.length) return { source: 'Workbook, sheet "' + wide.sheet + '"', rows, yearList: Object.keys(wide.fyCols) };
+    }
     const t = findTable(wb, ['OEM', 'Liability (MT)'], { optional: true, firstWins: true });
     if (!t) return null;
-    const rows = readRecords(t, 'OEM').map(({ get }) => ({ oem: str(get('OEM')), liability: n0(get('Liability (MT)')), period: str(get('Period')) || str(get('FY')) }))
+    const recs = readRecords(t, 'OEM').map(({ get }) => ({ oem: str(get('OEM')), liability: n0(get('Liability (MT)')), fy: fyLabel(get('FY')) || fyLabel(get('Year')) || fyLabel(get('Period')), period: str(get('Period')) }))
       .filter((r) => r.oem && !/^total$/i.test(r.oem));
-    return rows.length ? { source: 'Workbook, sheet "' + t.sheet + '"', rows } : null;
+    if (!recs.length) return null;
+    const anyFy = recs.some((r) => r.fy);
+    if (!anyFy) return { source: 'Workbook, sheet "' + t.sheet + '"', rows: recs.map((r) => ({ oem: r.oem, liability: r.liability, period: r.period, other: /other/i.test(r.oem) })) };
+    const byOem = new Map();
+    recs.forEach((r) => {
+      const o = byOem.get(r.oem) || { oem: r.oem, byYear: {}, liability: 0, other: /other/i.test(r.oem) };
+      if (r.fy) o.byYear[r.fy] = (o.byYear[r.fy] || 0) + r.liability;
+      o.liability += r.liability; byOem.set(r.oem, o);
+    });
+    return { source: 'Workbook, sheet "' + t.sheet + '"', rows: [...byOem.values()], yearList: [...new Set(recs.map((r) => r.fy).filter(Boolean))] };
+  }
+
+  /** Optional year summary: FY | Liability (MT) | Fulfilled (MT) | Status [| Filed On]. */
+  function parseEprYears(wb) {
+    let t = null, key = null;
+    for (const k of ['FY', 'Financial Year', 'Year']) { t = findTable(wb, [k, 'Status'], { optional: true, firstWins: true }); if (t) { key = k; break; } }
+    if (!t) return null;
+    const pick = (get, labels) => { for (const l of labels) { const v = num(get(l)); if (v != null) return v; } return null; };
+    const out = readRecords(t, key).map(({ get }) => ({
+      fy: fyLabel(get(key)),
+      liability: pick(get, ['Liability (MT)', 'Target (MT)', 'EPR Target (MT)', 'Obligation (MT)']),
+      fulfilled: pick(get, ['Fulfilled (MT)', 'Filed (MT)', 'Complied (MT)', 'Certificates Filed (MT)', 'EPR Certificates Filed (MT)', 'Achieved (MT)']),
+      status: str(get('Status')),
+      filedOn: excelDate(get('Filed On')) || excelDate(get('Filing Date')),
+    })).filter((r) => r.fy);
+    return out.length ? out : null;
   }
 
   const DAY = 86400000;
@@ -341,6 +414,7 @@
       overallLead: lead.overallLead,
       plan: parsePlan(wb),
       oemLiability: parseOemLiability(wb),
+      eprYears: parseEprYears(wb),
       fileName: fileName || 'workbook.xlsx',
       asOf,
       parsedAt: new Date(),
@@ -352,5 +426,5 @@
     };
   }
 
-  global.EPRParser = { parse, excelDate, refinerName, refinerKey };
+  global.EPRParser = { parse, excelDate, refinerName, refinerKey, fyLabel, fyStart };
 })(window);
