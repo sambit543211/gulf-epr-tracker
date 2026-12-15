@@ -59,10 +59,13 @@
     state.model = model; state.source = source;
     state.filters.month = String(monthOf(model.asOf));
     buildFilters();
-    $('#dataInfo').textContent = `Data as of ${fdate(model.asOf)} · ${model.fileName}` + (source === 'upload' ? ' (your upload)' : ' (bundled snapshot)');
+    $('#dataInfo').textContent = `As of ${fdate(model.asOf)} · ` + (source === 'upload' ? 'your upload, ' + model.fileName : 'bundled workbook');
+    $('#dataInfo').title = model.fileName;
     $('#resetBtn').hidden = source !== 'upload';
     const review = model.checks.filter((c) => c.status !== 'PASS').length;
     $('#checksBadge').textContent = review ? review : '';
+    $('#checksBadge2').textContent = review ? review : '';
+    $('#moreDot').hidden = !review;
     render();
   }
 
@@ -78,7 +81,7 @@
     else app.innerHTML = '<div class="error">No data bundled. Use “Update data (Excel)” to load the tracking workbook.</div>';
   }
 
-  $('#fileInput').addEventListener('change', async (e) => {
+  async function onFile(e) {
     const f = e.target.files[0]; if (!f) return;
     try {
       const buf = await f.arrayBuffer();
@@ -89,24 +92,65 @@
       app.insertAdjacentHTML('afterbegin', `<div class="error"><b>Could not read “${esc(f.name)}”.</b> ${esc(err.message)}<br>Please upload the RRBO &amp; EPR tracking workbook (same column headings as v17).</div>`);
     }
     e.target.value = '';
-  });
+    closeSheet();
+  }
+  $('#fileInput').addEventListener('change', onFile);
+  $('#fileInput2').addEventListener('change', onFile);
   $('#resetBtn').addEventListener('click', () => {
     try { localStorage.removeItem(STORE_KEY); } catch (e) { /* ignore */ }
     load(b64ToBuf(window.DEFAULT_WORKBOOK.base64), window.DEFAULT_WORKBOOK.name, 'bundled');
   });
   const FRAMED = (() => { try { return window.self !== window.top; } catch (e) { return true; } })();
-  if (FRAMED) { $('#printBtn').hidden = true; $('#packBtn').hidden = true; } // print & downloads are blocked inside embedded previews
+  if (FRAMED) { ['#printBtn', '#packBtn', '#packBtn2'].forEach((s) => { $(s).hidden = true; $(s).classList.remove('desk-only'); }); } // print & downloads are blocked inside embedded previews
   $('#printBtn').addEventListener('click', () => window.print());
   $('#packBtn').addEventListener('click', printPack);
+  $('#packBtn2').addEventListener('click', () => { closeSheet(); printPack(); });
+
+  // ---------- theme ----------
+  const THEME_KEY = 'gulfEprTracker.theme';
+  const theme = () => document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+  function applyTheme(t, save) {
+    document.documentElement.setAttribute('data-theme', t);
+    $('#themeBtn').setAttribute('aria-label', t === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
+    const meta = document.querySelector('meta[name="theme-color"]'); if (meta) meta.content = t === 'dark' ? '#050A1F' : '#192C76';
+    if (save) { try { localStorage.setItem(THEME_KEY, t); } catch (e) { /* ignore */ } }
+    if (state.model) render();
+  }
+  $('#themeBtn').addEventListener('click', () => applyTheme(theme() === 'dark' ? 'light' : 'dark', true));
+  applyTheme(theme(), false);
+  if (window.matchMedia) {
+    const mq = matchMedia('(prefers-color-scheme: dark)');
+    const follow = (e) => { let saved = null; try { saved = localStorage.getItem(THEME_KEY); } catch (err) { /* ignore */ } if (!saved) applyTheme(e.matches ? 'dark' : 'light', false); };
+    if (mq.addEventListener) mq.addEventListener('change', follow);
+  }
+
+  // ---------- "More" sheet (phones) ----------
+  const sheet = $('#moreSheet');
+  function closeSheet() { if (sheet.open) sheet.close(); }
+  sheet.addEventListener('click', (e) => {
+    if (e.target === sheet) { closeSheet(); return; }
+    const b = e.target.closest('button[data-tab]'); if (b) { closeSheet(); setTab(b.dataset.tab); }
+  });
 
   // ---------- tabs & filters ----------
   function setTab(tab) {
     state.tab = tab;
     document.querySelectorAll('#tabs button').forEach((x) => x.setAttribute('aria-selected', String(x.dataset.tab === tab)));
+    const inMore = ['consumption', 'oem', 'checks'].includes(tab);
+    document.querySelectorAll('#bottomnav button, #moreSheet button[data-tab]').forEach((x) => {
+      const on = x.dataset.tab === tab || (x.dataset.tab === 'more' && inMore);
+      if (on) x.setAttribute('aria-current', 'page'); else x.removeAttribute('aria-current');
+    });
     render();
     window.scrollTo({ top: 0 });
   }
   $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('button[data-tab]'); if (b) setTab(b.dataset.tab); });
+  $('#bottomnav').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-tab]'); if (!b) return;
+    if (b.dataset.tab === 'more') { if (typeof sheet.showModal === 'function') sheet.showModal(); else sheet.setAttribute('open', ''); return; }
+    if (b.dataset.tab === state.tab) { window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+    setTab(b.dataset.tab);
+  });
 
   function allMonths() {
     const m = state.model, set = new Set();
@@ -152,6 +196,11 @@
     if (!canvas) return;
     opts = opts || {};
     const surface = cssVar('--surface-1'), grid = cssVar('--grid'), text2 = cssVar('--text-secondary');
+    if (Chart.defaults) {
+      Chart.defaults.color = text2;
+      Chart.defaults.font.family = cssVar('--font-body') || 'Inter, sans-serif';
+      Chart.defaults.font.size = window.innerWidth < 560 ? 11 : 12;
+    }
     const horizontal = !!opts.horizontal;
     const nBars = series.filter((x) => !x.line).length;
     let bi = -1;
@@ -254,7 +303,7 @@
     return pill('good', 'Within capacity');
   }
   function plantMini(p) {
-    return `<div style="margin:10px 0 14px"><div class="meter-label"><span><b>${esc(p.plant)}</b> · capacity ${mt(p.capacity, 0)}</span>${plantStatus(p)}</div>
+    return `<div class="plant-card card tile" data-goto="plant" tabindex="0" role="link"><div class="head"><b>${esc(p.plant)} <span class="muted small" style="font-family:var(--font-body);font-weight:500">· ${mt(p.capacity, 0)} tank</span></b>${plantStatus(p)}</div>
       ${capMeter(p)}</div>`;
   }
   function capMeter(p) {
@@ -331,7 +380,8 @@
     if (!items.length) items.push(['good', 'Nothing needs attention for the current selection.', '']);
     return items;
   }
-  const attentionList = (items) => `<ul class="attention">${items.map(([k, t, g]) => `<li>${pill(k, { critical: 'Critical', serious: 'Action', warning: 'Follow up', info: 'Info', good: 'OK' }[k])}<span class="txt">${t}${g ? ` <a href="#" class="go no-print" data-goto="${esc(g)}">View</a>` : ''}</span></li>`).join('')}</ul>`;
+  const SEV = { critical: 'Critical', serious: 'Action', warning: 'Follow up', info: 'Info', good: 'All clear' };
+  const attentionList = (items) => `<ul class="attention">${items.map(([k, t, g]) => `<li><span class="sev ${k}" aria-hidden="true"></span><span class="txt"><span class="sev-label ${k}">${SEV[k]}</span>${t}${g ? ` <a href="#" class="go no-print" data-goto="${esc(g)}">View</a>` : ''}</span></li>`).join('')}</ul>`;
 
   // ---------- 1. Summary ----------
   function renderSummary() {
@@ -357,22 +407,29 @@
     const refs = [...byRef.values()].filter((o) => o.r + o.p > 0).sort((a, b) => (b.r + b.p) - (a.r + a.p));
     const plants = m.stock.plants.filter(inPlant);
 
+    const rp = pct(realised, committed);
     root.innerHTML = `
-      <h2 class="section-title">Sourcing in ${esc(monthLabel())} <small>${state.filters.plant ? esc(state.filters.plant) + ' · ' : ''}select a tile to see the POs behind it</small></h2>
-      <div class="grid g-kpi section">
-        ${kpi('RRBO ordered', mt(sum(cur, (r) => r.poQty), 0), `${cur.length} PO${cur.length === 1 ? '' : 's'} raised`, null, `sourcing||${scopeTxt}`, prev ? deltaBadge(sum(cur, (r) => r.poQty), sum(prev, (r) => r.poQty), pmL, plainMT) : '')}
-        ${kpi('Arrived at plants', mt(sum(arrCur, (r) => r.received), 1), `${arrCur.length} deliver${arrCur.length === 1 ? 'y' : 'ies'}, by arrival date`, null, 'plant', arrPrev ? deltaBadge(sum(arrCur, (r) => r.received), sum(arrPrev, (r) => r.received), pmL, plainMT) : '')}
-        ${kpi('Still to arrive (all open POs)', mt(sum(open, (r) => r.balance), 0), `${open.length} open PO${open.length === 1 ? '' : 's'}${overdue.length ? ` · <b class="overdue">${overdue.length} past expected date</b>` : ''}`, null, 'sourcing|open|all')}
-        ${kpi('Savings committed', lakh(committed), `on POs raised in ${esc(monthLabel())}`, null, `sourcing||${scopeTxt}`)}
-        ${kpi('Savings realised', lakh(realised), `${pct(realised, committed)}% of committed · ${lakh(committed - realised)} pending`, pct(realised, committed), `sourcing||${scopeTxt}`)}
-        ${kpi('EPR credits transferred', mt(eprT, 0), `of ${mt(eprC, 0)} committed on these POs`, pct(eprT, eprC), `sourcing||${scopeTxt}`)}
+      <div class="home-top section">
+        <div class="pulse">
+          <div class="eyebrow">Savings on POs raised in ${esc(monthLabel())}${state.filters.plant ? ' · ' + esc(state.filters.plant) : ''}</div>
+          <div class="big">₹${inr(committed, committed >= 1000 ? 0 : 2)}<small>lakh committed</small></div>
+          <div class="line"><b>${rp}% realised</b> so far${eprC ? ` · EPR credits ${pct(eprT, eprC)}% transferred` : ''}</div>
+          <div class="track" role="img" aria-label="${rp}% of committed savings realised"><i style="width:${Math.min(100, rp)}%"></i></div>
+          <div class="legs"><div>Realised<b>${lakh(realised)}</b></div><div>Still to realise<b>${lakh(committed - realised)}</b></div></div>
+          <button class="go-pill no-print" data-goto="sourcing||${scopeTxt}">See the POs <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+        </div>
+        <div class="grid g-kpi">
+          ${kpi('RRBO ordered', mt(sum(cur, (r) => r.poQty), 0), `${cur.length} PO${cur.length === 1 ? '' : 's'} raised`, null, `sourcing||${scopeTxt}`, prev ? deltaBadge(sum(cur, (r) => r.poQty), sum(prev, (r) => r.poQty), pmL, plainMT) : '')}
+          ${kpi('Arrived at plants', mt(sum(arrCur, (r) => r.received), 1), `${arrCur.length} deliver${arrCur.length === 1 ? 'y' : 'ies'}`, null, 'plant', arrPrev ? deltaBadge(sum(arrCur, (r) => r.received), sum(arrPrev, (r) => r.received), pmL, plainMT) : '')}
+          ${kpi('Still to arrive', mt(sum(open, (r) => r.balance), 0), `${open.length} open PO${open.length === 1 ? '' : 's'}${overdue.length ? ` · <b class="overdue">${overdue.length} late</b>` : ''}`, null, 'sourcing|open|all')}
+          ${kpi('EPR transferred', mt(eprT, 0), `of ${mt(eprC, 0)} committed`, pct(eprT, eprC), `sourcing||${scopeTxt}`)}
+        </div>
       </div>
 
       <div class="grid g-2 section">
         <div class="card"><h3>Needs attention</h3><p class="hint">Worked out from the workbook as of ${fdate(m.asOf)}</p>${attentionList(attentionItems(all))}</div>
-        <div class="card"><h3>Plant storage now</h3><p class="hint">Stock in tank and stock if every open PO arrives, against tank capacity</p>
+        <div><h2 class="sub-title" style="margin-top:4px">Plant storage now</h2>
           ${plants.map(plantMini).join('') || '<p class="muted">No plant stock data.</p>'}
-          <p class="small no-print"><a href="#" class="go" data-goto="plant">Arrival dates and week-by-week stock</a></p>
         </div>
       </div>
 
@@ -445,6 +502,24 @@
     ['stage', 'Status', (r) => pill(STAGE_KIND[r.stage], r.stage) + (r.flags.length ? ` <span class="flag" title="${esc(r.flags.join('\n'))}" aria-label="Data issue">⚑</span>` : '') + `<div style="margin-top:4px">${stepsHtml(r)}</div>`],
   ];
 
+  /** Phone card for one PO: who, progress bar, and the three facts people ask about. */
+  function poCard(r) {
+    const recv = r.received || 0, transit = r.delivered ? 0 : (r.inTransit || 0), q = r.poQty || 1;
+    const rest = Math.max(0, q - recv - transit);
+    const arrival = r.cancelled ? '–' : r.delivered ? fshort(r.arrivalDate) : r.expectedDate ? fshort(r.expectedDate) : '–';
+    const arrivalNote = r.cancelled ? '' : r.delivered ? 'arrived' : r.overdue ? '<span class="overdue">late</span>' : r.expectedEst ? 'estimate' : 'expected';
+    return `<button class="po-card" data-id="${esc(r.id)}" type="button">
+      <div class="top"><div><div class="id">${esc(r.id)}${r.flags.length ? ' <span class="flag" aria-label="Data issue">⚑</span>' : ''}</div><div class="who">${esc(r.supplier)} → ${esc(r.plant)}</div></div>${pill(STAGE_KIND[r.stage], r.stage)}</div>
+      ${r.cancelled ? '' : `<div class="prog"><div class="bar3" role="img" aria-label="${pct(recv, q)}% received"><div style="flex:${recv};background:var(--series-1)"></div><div style="flex:${transit};background:var(--series-3)"></div><div style="flex:${rest};background:transparent"></div></div>
+        <div class="meta"><span><b>${inr(recv, 1)}</b> of ${inr(r.poQty, 1)} MT received</span><span>${stepsHtml(r)}</span></div></div>`}
+      <div class="facts">
+        <div><small>To come</small><b>${r.cancelled ? '–' : inr(r.balance, 1) + ' MT'}</b></div>
+        <div><small>Arrival</small><b class="${r.overdue ? 'overdue' : ''}">${arrival}</b><i>${arrivalNote}</i></div>
+        <div><small>Saving</small><b>${lakh(r.totalCommitted)}</b><i>${r.totalRealised ? lakh(r.totalRealised) + ' realised' : 'not realised yet'}</i></div>
+      </div>
+    </button>`;
+  }
+
   function renderSourcing() {
     const m = state.model, ps = state.po, sm = selMonth();
     const base = posInScope();
@@ -473,7 +548,7 @@
     const chip = (val, label, n, key) => `<button class="chip" data-${key}="${esc(val)}" aria-pressed="${(key === 'stage' ? ps.stage : scope) === val}">${esc(label)}${n != null ? `<b>${n}</b>` : ''}</button>`;
 
     root.innerHTML = `
-      ${sm ? `<div class="chips section no-print" role="group" aria-label="Which POs">${chip('month', 'Raised in ' + fmonth(sm), base.filter((r) => r.month === sm).length, 'scope')}${chip('before', 'Earlier months', base.filter((r) => r.month < sm).length, 'scope')}${chip('all', 'All POs', base.length, 'scope')}</div>` : ''}
+      ${sm ? `<div class="seg section no-print" role="group" aria-label="Which POs">${chip('month', 'Raised in ' + MONTHS[new Date(sm).getUTCMonth()], base.filter((r) => r.month === sm).length, 'scope')}${chip('before', 'Earlier', base.filter((r) => r.month < sm).length, 'scope')}${chip('all', 'All', base.length, 'scope')}</div>` : ''}
       <div class="card hero section">
         <div>
           <div class="label">RRBO ordered · ${esc(scopeName)}</div>
@@ -492,17 +567,18 @@
         </div>
       </div>
       <div class="toolbar no-print">
-        <input type="search" id="poSearch" placeholder="Search PO, re-refiner, remark…" value="${esc(ps.q)}" aria-label="Search POs">
+        <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input type="search" id="poSearch" placeholder="Search PO, re-refiner, remark" value="${esc(ps.q)}" aria-label="Search POs"></div>
         <div class="chips" role="group" aria-label="Filter by status">
           ${chip('', 'All', scoped.length, 'stage')}
           ${nOpen ? chip('open', 'Still to arrive', nOpen, 'stage') : ''}
           ${nOver ? chip('overdue', 'Past expected date', nOver, 'stage') : ''}
           ${STAGE_ORDER.filter((s) => counts[s]).map((s) => chip(s, s, counts[s], 'stage')).join('')}
         </div>
-        <span style="flex:1"></span>
-        <button class="btn" id="csvBtn">${FRAMED ? 'Copy as CSV' : 'Download CSV'}</button>
+        <button class="btn desk-csv" id="csvBtn">${FRAMED ? 'Copy as CSV' : 'Download CSV'}</button>
       </div>
-      <div class="table-wrap"><table>
+      <div class="po-cards">${rows.map(poCard).join('') || '<p class="muted">No POs match the current selection.</p>'}
+        ${rows.length ? `<div class="list-foot"><span><b>${rows.length}</b> PO${rows.length === 1 ? '' : 's'}</span><span>Ordered <b>${mt(sum(rows, (r) => r.poQty), 0)}</b></span><span>To come <b>${mt(sum(rows, (r) => r.balance), 0)}</b></span><span>Saving <b>${lakh(sum(rows, (r) => r.totalCommitted))}</b></span></div>` : ''}</div>
+      <div class="table-wrap po-table"><table>
         <thead><tr>${PO_COLS.map(([k, l, , c]) => `<th class="sortable ${c || ''}" data-sort="${k}">${esc(l)} <span class="arrow">${ps.sort === k ? (ps.dir > 0 ? '▲' : '▼') : ''}</span></th>`).join('')}</tr></thead>
         <tbody>${rows.map((r) => `<tr class="clickable" data-id="${esc(r.id)}" tabindex="0">${PO_COLS.map(([, , f, c]) => `<td class="${c || ''}">${f(r)}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${PO_COLS.length}" class="muted">No POs match the current selection.</td></tr>`}</tbody>
         <tfoot><tr><td colspan="4">Total (${rows.length} PO${rows.length === 1 ? '' : 's'})</td><td class="n">${inr(sum(rows, (r) => r.poQty), 1)}</td><td class="n">${inr(sum(rows, (r) => r.received), 2)}</td><td class="n">${inr(sum(rows, (r) => r.balance), 1)}</td><td></td>
@@ -525,10 +601,10 @@
     bindPoRows();
   }
   function bindPoRows() {
-    root.querySelectorAll('tr.clickable[data-id]').forEach((tr) => {
+    root.querySelectorAll('tr.clickable[data-id], .po-card[data-id]').forEach((tr) => {
       const open = () => showPO(state.model.procurement.find((r) => r.id === tr.dataset.id));
       tr.addEventListener('click', open);
-      tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
+      if (tr.tagName === 'TR') tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
     });
   }
 
@@ -602,7 +678,7 @@
           ${kv('Pending realisation', lakh(r.pendingSaving))}${kv('Workbook row', 'RRBO Procurement, row ' + r.excelRow)}
         </dl>
         ${r.remark ? `<div class="remark"><b>Status / remarks:</b> ${esc(r.remark)}</div>` : ''}
-        ${r.flags.length ? `<div class="remark" style="border-color:var(--critical);background:#fff4f4"><b>Data issues to fix in the workbook:</b><ul style="margin:6px 0 0;padding-left:18px">${r.flags.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
+        ${r.flags.length ? `<div class="remark bad"><b>Data issues to fix in the workbook:</b><ul style="margin:6px 0 0;padding-left:18px">${r.flags.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
       </div>`;
     d.showModal();
     $('#dClose').addEventListener('click', () => d.close());
@@ -851,13 +927,32 @@
     $('#plantFilter').hidden = t === 'collection';
     $('#filters').classList.toggle('hidden', t === 'oem' || t === 'checks');
     $('#filterNote').textContent = t === 'plant' ? `Position as of ${fdate(state.model.asOf)}.` : t === 'collection' ? 'Collections are not tied to a plant.' : '';
+    const f = state.filters, cm = String(monthOf(state.model.asOf));
+    $('#fMonth').closest('.fpill').classList.toggle('active', f.month !== cm);
+    $('#fPlant').closest('.fpill').classList.toggle('active', !!f.plant);
+    $('#fRefiner').closest('.fpill').classList.toggle('active', !!f.refiner);
+    $('#fReset').hidden = f.month === cm && !f.plant && !f.refiner;
     try {
       VIEWS[t][1]();
+      stackTables(app);
       drawCharts();
     } catch (err) {
       console.error(err);
       app.innerHTML = `<div class="error"><b>Something went wrong displaying this view.</b> ${esc(err.message)}</div>`;
     }
+  }
+
+  /** On phones, wide tables turn into one card per row; each cell is labelled from its column heading. */
+  function stackTables(el) {
+    el.querySelectorAll('.table-wrap:not(.po-table) > table').forEach((t) => {
+      const heads = [...t.querySelectorAll('thead th')].map((th) => th.textContent.replace(/[▲▼]/g, '').trim());
+      if (heads.length < 5) return;
+      t.classList.add('stack'); t.parentElement.classList.add('stackable');
+      t.querySelectorAll('tbody tr').forEach((tr) => {
+        let i = 0;
+        [...tr.children].forEach((td) => { if (td.colSpan === 1) td.setAttribute('data-label', heads[i] || ''); i += td.colSpan || 1; });
+      });
+    });
   }
 
   /** Monthly management pack: every view for the current selection, one after another, then print. */
