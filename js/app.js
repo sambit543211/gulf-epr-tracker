@@ -20,6 +20,8 @@
   // ---------- formatting ----------
   const inr = (v, d) => (v == null || isNaN(v) ? '–' : Number(v).toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d }));
   const lakh = (v) => (v == null ? '–' : '₹' + inr(v, Math.abs(v) >= 1000 ? 0 : 2) + ' L');
+  /** Rupee figure from a ₹ lakh value: crore for overall views, lakh for a single month (or anything under ₹1 Cr). */
+  const money = (v, crore) => (v == null || isNaN(v) ? '–' : crore && Math.abs(v) >= 100 ? '₹' + inr(v / 100, 2) + ' Cr' : '₹' + inr(v, Math.abs(v) >= 100 ? 1 : 2) + ' L');
   const mt = (v, d) => (v == null ? '–' : inr(v, d != null ? d : (Math.abs(v) < 10 && v % 1 ? 2 : 1)) + ' MT');
   const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -58,7 +60,7 @@
     const model = EPRParser.parse(buf, name);
     if (!model.oemLiability && window.OEM_LIABILITY_SEED) model.oemLiability = window.OEM_LIABILITY_SEED;
     state.model = model; state.source = source;
-    state.filters.month = String(monthOf(model.asOf));
+    state.filters.month = ''; // leaders land on the overall picture
     buildFilters();
     $('#dataInfo').textContent = `As of ${fdate(model.asOf)} · ` + (source === 'upload' ? 'your upload, ' + model.fileName : 'bundled workbook');
     $('#dataInfo').title = model.fileName;
@@ -181,7 +183,7 @@
   ['fPlant', 'fRefiner', 'fMonth'].forEach((id) => $('#' + id).addEventListener('change', (e) => {
     state.filters[{ fPlant: 'plant', fRefiner: 'refiner', fMonth: 'month' }[id]] = e.target.value; render();
   }));
-  $('#fReset').addEventListener('click', () => { state.filters = { plant: '', refiner: '', month: String(monthOf(state.model.asOf)) }; buildFilters(); render(); });
+  $('#fReset').addEventListener('click', () => { state.filters = { plant: '', refiner: '', month: '' }; buildFilters(); render(); });
 
   const selMonth = () => (state.filters.month ? +state.filters.month : null);
   const monthLabel = () => (selMonth() ? fmonth(selMonth()) : 'all months');
@@ -384,6 +386,64 @@
   const SEV = { critical: 'Critical', serious: 'Action', warning: 'Follow up', info: 'Info', good: 'All clear' };
   const attentionList = (items) => `<ul class="attention">${items.map(([k, t, g]) => `<li><span class="sev ${k}" aria-hidden="true"></span><span class="txt"><span class="sev-label ${k}">${SEV[k]}</span>${t}${g ? ` <a href="#" class="go no-print" data-goto="${esc(g)}">View</a>` : ''}</span></li>`).join('')}</ul>`;
 
+
+  // ---------- savings by month + insights (Home) ----------
+  /** Committed and realised savings per PO month, for non-cancelled POs in the plant / re-refiner selection. */
+  function savingsByMonth(rows) {
+    const map = new Map();
+    rows.filter((r) => !r.cancelled && r.month).forEach((r) => {
+      const o = map.get(r.month) || { mo: r.month, n: 0, mt: 0, kg: 0, base: 0, epr: 0, tot: 0, real: 0 };
+      o.n++; o.mt += r.poQty || 0; o.kg += (r.delivered && r.received ? r.received : r.poQty || 0) * 1000;
+      o.base += r.baseCommitted; o.epr += r.eprSavCommitted; o.tot += r.totalCommitted; o.real += r.totalRealised;
+      map.set(r.month, o);
+    });
+    const list = [...map.values()].sort((a, b) => a.mo - b.mo);
+    const t = list.reduce((a, x) => ({ n: a.n + x.n, mt: a.mt + x.mt, kg: a.kg + x.kg, base: a.base + x.base, epr: a.epr + x.epr, tot: a.tot + x.tot, real: a.real + x.real }), { n: 0, mt: 0, kg: 0, base: 0, epr: 0, tot: 0, real: 0 });
+    return { list, t };
+  }
+  const perKg = (x) => (x.kg ? (x.tot * 1e5) / x.kg : 0); // ₹ lakh → ₹, per kg
+  const INSIGHT_ICON = { up: '▲', down: '▼', star: '★', info: 'i', warn: '!' };
+  /** Plain-language trend notes for the Home insights card. Each item: [kind, html]. */
+  function savingsInsights(S, sm, cur, prev, pmL) {
+    const out = [], t = S.t, L = S.list;
+    if (!L.length) return [['info', 'No POs with savings in this selection yet.']];
+    const avgKg = perKg(t);
+    if (!sm) {
+      const best = L.reduce((a, x) => (x.tot > a.tot ? x : a));
+      out.push(['star', `<b>${fmonth(best.mo)}</b> was the biggest month: ${money(best.tot)} on ${plainMT(best.mt)}, <b>${pct(best.tot, t.tot)}%</b> of all savings.`]);
+      out.push(['info', `Every kg of RRBO saves about <b>₹${inr(avgKg, 1)}</b> against virgin base oil: ₹${inr(t.kg ? t.base * 1e5 / t.kg : 0, 1)} from the price gap and ₹${inr(t.kg ? t.epr * 1e5 / t.kg : 0, 1)} from EPR credits.`]);
+      const pend = L.map((x) => ({ mo: x.mo, p: x.tot - x.real })).reduce((a, x) => (x.p > a.p ? x : a));
+      out.push([pct(t.real, t.tot) < 50 ? 'warn' : 'up', `<b>${pct(t.real, t.tot)}%</b> realised so far. ${money(t.tot - t.real, true)} is still to come${pend.p > 0 ? `, ${pct(pend.p, t.tot - t.real)}% of it from ${fmonth(pend.mo)} POs` : ''}.`]);
+      if (L.length >= 4) {
+        const h = Math.floor(L.length / 2), a = L.slice(0, h), b = L.slice(L.length - h);
+        const ma = sum(a, (x) => x.mt) / a.length, mb = sum(b, (x) => x.mt) / b.length;
+        out.push([mb >= ma ? 'up' : 'down', `Buying is ${mb >= ma ? 'picking up' : 'slowing'}: ${plainMT(Math.round(mb))} a month lately against ${plainMT(Math.round(ma))} a month earlier.`]);
+      }
+    } else {
+      const x = L.find((y) => y.mo === sm) || { tot: 0, mt: 0, kg: 0, base: 0, epr: 0, real: 0, n: 0 };
+      const p = L.find((y) => y.mo === addMonths(sm, -1));
+      if (!x.n) out.push(['info', `No POs raised in ${fmonth(sm)}.`]);
+      else if (p && p.tot) {
+        const d = x.tot - p.tot;
+        out.push([d >= 0 ? 'up' : 'down', `${money(x.tot)} committed, ${d >= 0 ? 'up' : 'down'} <b>${Math.abs(pct(d, p.tot))}%</b> on ${esc(pmL)} (${money(p.tot)}). Volume ${plainMT(x.mt)} against ${plainMT(p.mt)}.`]);
+      }
+      if (sm === monthOf(state.model.asOf) && x.n) out.push(['info', `The month is still open: figures run to ${fdate(state.model.asOf)}, so compare with care.`]);
+      if (x.n) {
+        const k = perKg(x);
+        out.push([k >= avgKg ? 'up' : 'down', `Saving of <b>₹${inr(k, 1)}/kg</b> on these POs, ${k >= avgKg ? 'above' : 'below'} the ₹${inr(avgKg, 1)}/kg average across all months.`]);
+        if (!x.epr && t.epr) out.push(['warn', `None of these POs carry an EPR saving yet. EPR credits add ₹${inr(t.kg ? t.epr * 1e5 / t.kg : 0, 1)}/kg on average.`]);
+        else if (x.epr) out.push(['info', `EPR credits are <b>${pct(x.epr, x.tot)}%</b> of this month's saving, against ${pct(t.epr, t.tot)}% overall.`]);
+      }
+      const rank = L.slice().sort((a, b) => b.tot - a.tot).findIndex((y) => y.mo === sm);
+      if (x.n && L.length > 2) out.push(['star', `${fmonth(sm)} ranks <b>${rank + 1} of ${L.length}</b> months by savings.`]);
+    }
+    const byRef = new Map();
+    cur.forEach((r) => { if (!r.cancelled) byRef.set(r.supplier, (byRef.get(r.supplier) || 0) + r.totalCommitted); });
+    const tot = sum([...byRef.values()], (v) => v), top = [...byRef].sort((a, b) => b[1] - a[1])[0];
+    if (top && tot && byRef.size > 1) out.push(['info', `<b>${esc(top[0])}</b> brings ${pct(top[1], tot)}% of the savings${sm ? ' this month' : ''}.`]);
+    return out.slice(0, 5);
+  }
+
   // ---------- 1. Summary ----------
   function renderSummary() {
     const m = state.model, all = posInScope(), sm = selMonth();
@@ -409,15 +469,39 @@
     const plants = m.stock.plants.filter(inPlant);
 
     const rp = pct(realised, committed);
+    const crore = !sm, baseC = sum(cur, (r) => r.baseCommitted), eprS = sum(cur, (r) => r.eprSavCommitted);
+    const S = savingsByMonth(all), cm0 = monthOf(m.asOf), lm0 = addMonths(cm0, -1);
+    const prevTot = pm ? sum(prev, (r) => r.totalCommitted) : null;
+    const scopeChip = (v, label, sub) => `<button class="chip" data-scope-month="${v}" aria-pressed="${String(state.filters.month) === String(v)}">${label}<small>${sub}</small></button>`;
+    const vsPrev = prevTot != null ? (prevTot ? `<span class="vs ${committed >= prevTot ? 'up' : 'down'}">${committed >= prevTot ? '▲' : '▼'} ${Math.abs(pct(committed - prevTot, prevTot))}% vs ${esc(pmL)}</span>` : '') : '';
+    const sMonths = S.list.map((x) => x.mo);
+    const savSeries = [
+      { label: 'Base oil price saving', color: '--series-1', data: S.list.map((x) => x.base) },
+      { label: 'EPR credit saving', color: '--series-2', data: S.list.map((x) => x.epr) },
+      { label: 'Realised so far', color: '--series-3', line: true, data: S.list.map((x) => x.real) },
+    ];
     root.innerHTML = `
       ${complianceStrip()}
       <div class="home-top section">
         <div class="pulse">
-          <div class="eyebrow">Savings on POs raised in ${esc(monthLabel())}${state.filters.plant ? ' · ' + esc(state.filters.plant) : ''}</div>
-          <div class="big">₹${inr(committed, committed >= 1000 ? 0 : 2)}<small>lakh committed</small></div>
-          <div class="line"><b>${rp}% realised</b> so far${eprC ? ` · EPR credits ${pct(eprT, eprC)}% transferred` : ''}</div>
+          <div class="seg hero-seg no-print" role="group" aria-label="Savings period">
+            ${scopeChip('', 'Overall', 'to date')}${scopeChip(cm0, 'This month', MONTHS[new Date(cm0).getUTCMonth()])}${scopeChip(lm0, 'Last month', MONTHS[new Date(lm0).getUTCMonth()])}
+          </div>
+          <div class="eyebrow">Net savings committed · ${sm ? 'POs raised in ' + esc(monthLabel()) : 'all POs to ' + fshort(m.asOf)}${state.filters.plant ? ' · ' + esc(state.filters.plant) : ''}</div>
+          <div class="big">${money(committed, crore)}${vsPrev}</div>
+          <div class="line"><b>${rp}% realised</b> · ${cur.length} PO${cur.length === 1 ? '' : 's'}, ${plainMT(sum(cur, (r) => r.poQty))}${eprC ? ` · EPR credits ${pct(eprT, eprC)}% transferred` : ''}</div>
           <div class="track" role="img" aria-label="${rp}% of committed savings realised"><i style="width:${Math.min(100, rp)}%"></i></div>
-          <div class="legs"><div>Realised<b>${lakh(realised)}</b></div><div>Still to realise<b>${lakh(committed - realised)}</b></div></div>
+          <div class="legs"><div>Realised<b>${money(realised, crore)}</b></div><div>Still to realise<b>${money(committed - realised, crore)}</b></div></div>
+          <div class="split" role="img" aria-label="Base oil saving ${pct(baseC, committed)}%, EPR saving ${pct(eprS, committed)}%"><i class="b" style="width:${pct(baseC, committed)}%"></i><i class="e" style="width:${committed ? 100 - pct(baseC, committed) : 0}%"></i></div>
+          <div class="split-key"><span><i class="b"></i>Base oil price gap <b>${money(baseC, crore)}</b></span><span><i class="e"></i>EPR credits <b>${money(eprS, crore)}</b></span></div>
+          <details class="how no-print"><summary>How is this worked out?</summary>
+            <ul>
+              <li><b>Base oil saving</b> per PO = quantity × (virgin base oil reference price on the negotiation date − RRBO price). Quantity is the received MT once delivered, else the PO MT.</li>
+              <li><b>EPR saving</b> = EPR credits tied to the PO (MT) × EPR credit value (₹/kg).</li>
+              <li><b>Committed</b> is both together, counted in the month the PO was raised. <b>Realised</b> is base saving on POs delivered by ${fdate(m.asOf)} plus EPR credits actually transferred.</li>
+              <li>From the RRBO Procurement sheet. Overall is shown in ₹ crore, a single month in ₹ lakh.</li>
+            </ul>
+          </details>
           <button class="go-pill no-print" data-goto="sourcing||${scopeTxt}">See the POs <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
         </div>
         <div class="grid g-kpi">
@@ -425,6 +509,13 @@
           ${kpi('Arrived at plants', mt(sum(arrCur, (r) => r.received), 1), `${arrCur.length} deliver${arrCur.length === 1 ? 'y' : 'ies'}`, null, 'plant', arrPrev ? deltaBadge(sum(arrCur, (r) => r.received), sum(arrPrev, (r) => r.received), pmL, plainMT) : '')}
           ${kpi('Still to arrive', mt(sum(open, (r) => r.balance), 0), `${open.length} open PO${open.length === 1 ? '' : 's'}${overdue.length ? ` · <b class="overdue">${overdue.length} late</b>` : ''}`, null, 'sourcing|open|all')}
           ${kpi('EPR transferred', mt(eprT, 0), `of ${mt(eprC, 0)} committed`, pct(eprT, eprC), `sourcing||${scopeTxt}`)}
+        </div>
+      </div>
+
+      <div class="grid g-2 section">
+        ${S.list.length ? chartCard('chSav', 'Savings and procurement by month', 'Committed net savings by PO month, ₹ lakh. The line is what has been realised so far.', sMonths.map(fmonth), savSeries, { stacked: true, unit: 'L' }) : ''}
+        <div class="card insights"><h3>What the numbers say</h3><p class="hint">${sm ? esc(monthLabel()) + ' against the months before it' : 'Trends across all POs to date'}</p>
+          <ul>${savingsInsights(S, sm, cur, prev, pmL).map(([k, t]) => `<li><span class="ib ${k}" aria-hidden="true">${INSIGHT_ICON[k]}</span><span>${t}</span></li>`).join('')}</ul>
         </div>
       </div>
 
@@ -452,6 +543,7 @@
         ${refs.length ? chartCard('chRef', 'Savings by re-refiner', `Committed net savings on POs raised in ${esc(monthLabel())} (₹ lakh)`, refs.map((o) => o.name), [
           { label: 'Realised', color: '--series-1', data: refs.map((o) => o.r) }, { label: 'Pending realisation', color: '--series-2', data: refs.map((o) => o.p) }], { stacked: true, unit: 'L', horizontal: true }) : ''}
       </div>`;
+    root.querySelectorAll('[data-scope-month]').forEach((b) => b.addEventListener('click', () => { state.filters.month = b.dataset.scopeMonth; buildFilters(); render(); }));
   }
 
   // ---------- EPR compliance model (shared by Home and the Compliance view) ----------
@@ -1025,7 +1117,7 @@
     $('#plantFilter').hidden = t === 'collection';
     $('#filters').classList.toggle('hidden', t === 'oem' || t === 'checks');
     $('#filterNote').textContent = t === 'plant' ? `Position as of ${fdate(state.model.asOf)}.` : t === 'collection' ? 'Collections are not tied to a plant.' : '';
-    const f = state.filters, cm = String(monthOf(state.model.asOf));
+    const f = state.filters, cm = '';
     $('#fMonth').closest('.fpill').classList.toggle('active', f.month !== cm);
     $('#fPlant').closest('.fpill').classList.toggle('active', !!f.plant);
     $('#fRefiner').closest('.fpill').classList.toggle('active', !!f.refiner);
