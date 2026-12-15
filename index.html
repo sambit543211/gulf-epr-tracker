@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Gulf RRBO &amp; EPR Tracker</title>
-  <meta name="claude:search" content="A management dashboard tracking re-refined base oil (RRBO) procurement, EPR credits, savings, plant storage and used-oil collection, built from an Excel tracking workbook. Tabs cover an overview with an attention list, a PO tracker with progress steps, plant stock against capacity, collections and leads, and data-quality checks. Navy and orange branded KPI tiles, bar charts and tables; you can load a newer workbook with an upload button.">
+  <meta name="claude:search" content="A management dashboard tracking re-refined base oil (RRBO) procurement, EPR credits, savings, plant storage and used-oil collection, built from an Excel tracking workbook. Six views driven by one month and plant selector: a summary with clickable tiles and an attention list, sourcing POs with arrival dates and savings realisation, plant capacity with an 8-week stock projection, consumption against plan or run-rate, used-oil collection by source, and OEM EPR liability coverage, plus data checks and a printable monthly pack. Navy and orange branded KPI tiles, bar charts and tables; you can load a newer workbook with an upload button.">
   <link rel="icon" href="assets/gulf-logo.png">
   <link rel="stylesheet" href="css/styles.css">
 </head>
@@ -24,21 +24,24 @@
       </label>
       <button class="btn" id="resetBtn" hidden title="Go back to the bundled snapshot">Use bundled data</button>
       <button class="btn" id="printBtn" title="Print or save this view as PDF">Print / PDF</button>
+      <button class="btn" id="packBtn" title="All six views for the selected month, ready to save as one PDF">Monthly pack (PDF)</button>
     </div>
   </header>
 
   <nav class="tabs no-print" role="tablist" id="tabs">
-    <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
-    <button role="tab" data-tab="pos">PO Tracker</button>
-    <button role="tab" data-tab="stock">Plant Stock</button>
-    <button role="tab" data-tab="collection">Collections &amp; Leads</button>
+    <button role="tab" data-tab="summary" aria-selected="true">Summary</button>
+    <button role="tab" data-tab="sourcing">Sourcing (POs)</button>
+    <button role="tab" data-tab="plant">Plant Capacity</button>
+    <button role="tab" data-tab="consumption">Consumption</button>
+    <button role="tab" data-tab="collection">Collection</button>
+    <button role="tab" data-tab="oem">OEM Liability</button>
     <button role="tab" data-tab="checks">Data Checks <span class="count" id="checksBadge"></span></button>
   </nav>
 
   <section class="filters no-print" id="filters">
-    <label>Plant <select id="fPlant"></select></label>
-    <label>Re-refiner <select id="fRefiner"></select></label>
-    <label>Entry month <select id="fMonth"></select></label>
+    <label id="monthFilter">Month <select id="fMonth"></select></label>
+    <label id="plantFilter">Plant <select id="fPlant"></select></label>
+    <label id="refinerFilter">Re-refiner <select id="fRefiner"></select></label>
     <button class="btn btn-link" id="fReset">Reset filters</button>
     <span class="filter-note" id="filterNote"></span>
   </section>

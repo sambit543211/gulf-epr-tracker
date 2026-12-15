@@ -4,31 +4,42 @@
 
   const STORE_KEY = 'gulfEprTracker.workbook.v1';
   const AGE_ALERT_DAYS = 30; // PO awaiting dispatch longer than this is flagged
+  const WEEKS_AHEAD = 8;
+  const DAY = 86400000;
   const $ = (sel, el) => (el || document).querySelector(sel);
   const app = $('#app');
+  let root = app; // views render into root (the pack view swaps it per section)
   const charts = [];
-  const state = { model: null, source: 'bundled', tab: 'overview', filters: { plant: '', refiner: '', month: '' }, po: { stage: '', q: '', sort: 'id', dir: 1 } };
+  const state = {
+    model: null, source: 'bundled', tab: 'summary',
+    filters: { plant: '', refiner: '', month: '' },
+    po: { stage: '', q: '', sort: 'poDate', dir: -1, scope: 'month' },
+  };
 
   // ---------- formatting ----------
   const inr = (v, d) => (v == null || isNaN(v) ? '–' : Number(v).toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d }));
-  const lakh = (v) => (v == null ? '–' : '₹' + inr(v, Math.abs(v) >= 100 ? 1 : 2) + ' L');
+  const lakh = (v) => (v == null ? '–' : '₹' + inr(v, Math.abs(v) >= 1000 ? 0 : 2) + ' L');
   const mt = (v, d) => (v == null ? '–' : inr(v, d != null ? d : (Math.abs(v) < 10 && v % 1 ? 2 : 1)) + ' MT');
   const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const fdate = (d) => (d ? String(d.getUTCDate()).padStart(2, '0') + '-' + MONTHS[d.getUTCMonth()] + '-' + d.getUTCFullYear() : '–');
+  const fshort = (d) => (d ? String(d.getUTCDate()).padStart(2, '0') + '-' + MONTHS[d.getUTCMonth()] : '–');
   const fmonth = (ts) => { const d = new Date(ts); return MONTHS[d.getUTCMonth()] + ' ' + d.getUTCFullYear(); };
+  const monthOf = (d) => (d ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) : null);
+  const addMonths = (ts, n) => { const d = new Date(ts); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + n, 1); };
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const sum = (arr, f) => arr.reduce((t, r) => t + (f(r) || 0), 0);
-  const daysBetween = (a, b) => Math.round((b - a) / 86400000);
+  const daysBetween = (a, b) => Math.round((b - a) / DAY);
   const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 
   const ICON = { good: '✓', warning: '!', serious: '!', critical: '!', neutral: '•', info: 'i' };
   const pill = (kind, label) => `<span class="status st-${kind}"><span class="ic" aria-hidden="true">${ICON[kind]}</span>${esc(label)}</span>`;
   const STAGE_KIND = {
     'Completed': 'good', 'Delivered – EPR pending': 'warning', 'Arrived – confirm delivery': 'warning',
-    'In transit': 'info', 'Awaiting dispatch': 'neutral', 'Cancelled': 'neutral',
+    'In transit': 'info', 'Partly dispatched': 'info', 'Awaiting dispatch': 'neutral', 'Cancelled': 'neutral',
   };
-  const STAGE_ORDER = ['Awaiting dispatch', 'In transit', 'Arrived – confirm delivery', 'Delivered – EPR pending', 'Completed', 'Cancelled'];
+  const STAGE_ORDER = ['Awaiting dispatch', 'Partly dispatched', 'In transit', 'Arrived – confirm delivery', 'Delivered – EPR pending', 'Completed', 'Cancelled'];
+  const REAL_KIND = { 'Realised': 'good', 'Partly realised': 'warning', 'Not yet realised': 'neutral', 'Cancelled': 'neutral' };
 
   // ---------- data loading ----------
   function b64ToBuf(b64) {
@@ -44,7 +55,9 @@
 
   function load(buf, name, source) {
     const model = EPRParser.parse(buf, name);
+    if (!model.oemLiability && window.OEM_LIABILITY_SEED) model.oemLiability = window.OEM_LIABILITY_SEED;
     state.model = model; state.source = source;
+    state.filters.month = String(monthOf(model.asOf));
     buildFilters();
     $('#dataInfo').textContent = `Data as of ${fdate(model.asOf)} · ${model.fileName}` + (source === 'upload' ? ' (your upload)' : ' (bundled snapshot)');
     $('#resetBtn').hidden = source !== 'upload';
@@ -82,22 +95,35 @@
     load(b64ToBuf(window.DEFAULT_WORKBOOK.base64), window.DEFAULT_WORKBOOK.name, 'bundled');
   });
   const FRAMED = (() => { try { return window.self !== window.top; } catch (e) { return true; } })();
-  if (FRAMED) $('#printBtn').hidden = true; // print & downloads are blocked inside embedded previews
+  if (FRAMED) { $('#printBtn').hidden = true; $('#packBtn').hidden = true; } // print & downloads are blocked inside embedded previews
   $('#printBtn').addEventListener('click', () => window.print());
+  $('#packBtn').addEventListener('click', printPack);
 
   // ---------- tabs & filters ----------
-  $('#tabs').addEventListener('click', (e) => {
-    const b = e.target.closest('button[data-tab]'); if (!b) return;
-    state.tab = b.dataset.tab;
-    document.querySelectorAll('#tabs button').forEach((x) => x.setAttribute('aria-selected', String(x === b)));
+  function setTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll('#tabs button').forEach((x) => x.setAttribute('aria-selected', String(x.dataset.tab === tab)));
     render();
-  });
+    window.scrollTo({ top: 0 });
+  }
+  $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('button[data-tab]'); if (b) setTab(b.dataset.tab); });
+
+  function allMonths() {
+    const m = state.model, set = new Set();
+    m.procurement.forEach((r) => r.month && set.add(r.month));
+    m.procurement.forEach((r) => r.arrivalDate && set.add(monthOf(r.arrivalDate)));
+    m.collections.forEach((c) => c.month && set.add(c.month));
+    m.stock.usage.forEach((u) => set.add(u.month));
+    m.plan.forEach((p) => set.add(p.month));
+    set.add(monthOf(m.asOf));
+    return [...set].sort((a, b) => a - b);
+  }
 
   function buildFilters() {
-    const p = state.model.procurement;
-    const plants = [...new Set(p.map((r) => r.plant).filter(Boolean))].sort();
+    const m = state.model, p = m.procurement;
+    const plants = [...new Set(p.map((r) => r.plant).concat(m.stock.plants.map((x) => x.plant)).filter(Boolean))].sort();
     const refs = new Map(); p.forEach((r) => { if (!refs.has(r.supplierKey)) refs.set(r.supplierKey, r.supplier); });
-    const months = [...new Set(p.map((r) => r.month).filter(Boolean))].sort();
+    const months = allMonths();
     const opt = (v, l, sel) => `<option value="${esc(v)}"${sel ? ' selected' : ''}>${esc(l)}</option>`;
     const f = state.filters;
     if (!plants.includes(f.plant)) f.plant = '';
@@ -105,33 +131,45 @@
     if (!months.includes(+f.month)) f.month = '';
     $('#fPlant').innerHTML = opt('', 'All plants') + plants.map((x) => opt(x, x, x === f.plant)).join('');
     $('#fRefiner').innerHTML = opt('', 'All re-refiners') + [...refs].sort((a, b) => a[1].localeCompare(b[1])).map(([k, n]) => opt(k, n, k === f.refiner)).join('');
-    $('#fMonth').innerHTML = opt('', 'All months') + months.map((m) => opt(m, fmonth(m), String(m) === String(f.month))).join('');
+    $('#fMonth').innerHTML = opt('', 'All months') + months.slice().reverse().map((x) => opt(x, fmonth(x) + (x === monthOf(m.asOf) ? ' (current)' : ''), String(x) === String(f.month))).join('');
   }
   ['fPlant', 'fRefiner', 'fMonth'].forEach((id) => $('#' + id).addEventListener('change', (e) => {
     state.filters[{ fPlant: 'plant', fRefiner: 'refiner', fMonth: 'month' }[id]] = e.target.value; render();
   }));
-  $('#fReset').addEventListener('click', () => { state.filters = { plant: '', refiner: '', month: '' }; buildFilters(); render(); });
+  $('#fReset').addEventListener('click', () => { state.filters = { plant: '', refiner: '', month: String(monthOf(state.model.asOf)) }; buildFilters(); render(); });
 
-  function filtered() {
-    const f = state.filters;
-    return state.model.procurement.filter((r) =>
-      (!f.plant || r.plant === f.plant) && (!f.refiner || r.supplierKey === f.refiner) && (!f.month || String(r.month) === String(f.month)));
-  }
-  const filtersActive = () => !!(state.filters.plant || state.filters.refiner || state.filters.month);
+  const selMonth = () => (state.filters.month ? +state.filters.month : null);
+  const monthLabel = () => (selMonth() ? fmonth(selMonth()) : 'all months');
+  const inPlant = (x) => !state.filters.plant || x.plant === state.filters.plant;
+  const inMonth = (ts) => !selMonth() || ts === selMonth();
+  /** POs in the plant + re-refiner selection (month is applied per view). */
+  const posInScope = () => state.model.procurement.filter((r) => inPlant(r) && (!state.filters.refiner || r.supplierKey === state.filters.refiner));
+  const openPOs = (rows) => rows.filter((r) => !r.cancelled && !r.delivered && r.balance > 0);
 
   // ---------- charts ----------
   function destroyCharts() { while (charts.length) charts.pop().destroy(); }
   function barChart(canvas, labels, series, opts) {
+    if (!canvas) return;
     opts = opts || {};
     const surface = cssVar('--surface-1'), grid = cssVar('--grid'), text2 = cssVar('--text-secondary');
     const horizontal = !!opts.horizontal;
-    const datasets = series.map((s, i) => ({
-      label: s.label, data: s.data, backgroundColor: cssVar(s.color),
-      borderColor: surface, borderWidth: opts.stacked ? (horizontal ? { right: 2, left: 0, top: 0, bottom: 0 } : { top: 2, bottom: 0, left: 0, right: 0 }) : 0,
-      borderSkipped: 'start',
-      borderRadius: !opts.stacked || i === series.length - 1 ? 4 : 0,
-      maxBarThickness: horizontal ? 22 : 40, categoryPercentage: 0.7, barPercentage: opts.stacked ? 0.9 : 0.85,
-    }));
+    const nBars = series.filter((x) => !x.line).length;
+    let bi = -1;
+    const datasets = series.map((s, i) => {
+      if (s.line) {
+        return { type: 'line', label: s.label, data: s.data, borderColor: cssVar(s.color), backgroundColor: cssVar(s.color),
+          borderWidth: 2, borderDash: s.dash ? [6, 4] : [], pointRadius: s.dash ? 0 : 3, order: 0, stack: 'line-' + i };
+      }
+      bi++;
+      return {
+        label: s.label, data: s.data, backgroundColor: cssVar(s.color), order: 1,
+        borderColor: surface, borderWidth: opts.stacked ? (horizontal ? { right: 2, left: 0, top: 0, bottom: 0 } : { top: 2, bottom: 0, left: 0, right: 0 }) : 0,
+        borderSkipped: 'start',
+        borderRadius: !opts.stacked || bi === nBars - 1 ? 4 : 0,
+        maxBarThickness: horizontal ? 22 : 40, categoryPercentage: 0.7, barPercentage: opts.stacked ? 0.9 : 0.85,
+      };
+    });
+    const fmtV = (v) => (opts.unit === 'L' ? lakh(v) : mt(v));
     const valueAxis = { stacked: !!opts.stacked, beginAtZero: true, grid: { color: grid, drawTicks: false }, border: { display: false },
       ticks: { color: text2, padding: 6, callback: (v) => (opts.unit === 'L' ? '₹' + inr(v, 0) : inr(v, 0)) } };
     const catAxis = { stacked: !!opts.stacked, grid: { display: false }, border: { color: grid }, ticks: { color: text2, autoSkip: false,
@@ -147,8 +185,8 @@
           tooltip: {
             backgroundColor: '#1A1A1A', padding: 10, boxPadding: 4, usePointStyle: true,
             callbacks: {
-              label: (ctx) => ` ${ctx.dataset.label}: ${opts.unit === 'L' ? lakh(ctx.parsed[horizontal ? 'x' : 'y']) : mt(ctx.parsed[horizontal ? 'x' : 'y'])}`,
-              footer: opts.stacked ? (items) => 'Total: ' + (opts.unit === 'L' ? lakh(sum(items, (i) => i.parsed[horizontal ? 'x' : 'y'])) : mt(sum(items, (i) => i.parsed[horizontal ? 'x' : 'y']))) : undefined,
+              label: (ctx) => ` ${ctx.dataset.label}: ${fmtV(ctx.parsed[horizontal ? 'x' : 'y'])}`,
+              footer: opts.stacked && nBars > 1 ? (items) => 'Total: ' + fmtV(sum(items.filter((i) => i.dataset.type !== 'line'), (i) => i.parsed[horizontal ? 'x' : 'y'])) : undefined,
             },
           },
         },
@@ -157,146 +195,61 @@
     });
     charts.push(c);
   }
-  const legendHtml = (series) => `<div class="legend">${series.map((s) => `<span><i class="swatch" style="background:var(${s.color})"></i>${esc(s.label)}</span>`).join('')}</div>`;
+  const legendHtml = (series) => `<div class="legend">${series.map((s) => `<span><i class="swatch${s.line ? ' line' : ''}" style="background:var(${s.color})"></i>${esc(s.label)}</span>`).join('')}</div>`;
+  let pendingCharts = [];
+  /** Card with a chart, a legend and a "Show as table" toggle. The chart is drawn by drawCharts() once the HTML is in place. */
   function chartCard(id, title, hint, labels, series, opts, tall) {
+    pendingCharts.push([id, labels, series, opts]);
     const unit = opts.unit === 'L' ? '₹ lakh' : 'MT';
-    const rows = labels.map((l, i) => `<tr><td>${esc(l)}</td>${series.map((s) => `<td class="n">${inr(s.data[i], 2)}</td>`).join('')}${opts.stacked ? `<td class="n"><b>${inr(sum(series, (s) => s.data[i]), 2)}</b></td>` : ''}</tr>`).join('');
+    const bars = series.filter((s) => !s.line);
+    const showTotal = opts.stacked && bars.length > 1;
+    const rows = labels.map((l, i) => `<tr><td>${esc(l)}</td>${series.map((s) => `<td class="n">${inr(s.data[i], 2)}</td>`).join('')}${showTotal ? `<td class="n"><b>${inr(sum(bars, (s) => s.data[i]), 2)}</b></td>` : ''}</tr>`).join('');
     return `<div class="card" id="card-${id}">
       <div class="card-head"><div><h3>${esc(title)}</h3><p class="hint">${hint}</p></div>
-      <button class="btn btn-link toggle-table" data-card="card-${id}">Show as table</button></div>
+      <button class="btn btn-link toggle-table no-print" data-card="card-${id}">Show as table</button></div>
       ${series.length > 1 ? legendHtml(series) : ''}
       <div class="chart-box${tall ? ' tall' : ''}"><canvas id="${id}" role="img" aria-label="${esc(title)}"></canvas></div>
-      <div class="chart-table table-wrap"><table><thead><tr><th></th>${series.map((s) => `<th class="n">${esc(s.label)} (${unit})</th>`).join('')}${opts.stacked ? `<th class="n">Total</th>` : ''}</tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="chart-table table-wrap"><table><thead><tr><th></th>${series.map((s) => `<th class="n">${esc(s.label)} (${unit})</th>`).join('')}${showTotal ? `<th class="n">Total</th>` : ''}</tr></thead><tbody>${rows}</tbody></table></div>
     </div>`;
   }
+  function drawCharts() { pendingCharts.forEach(([id, l, s, o]) => barChart(document.getElementById(id), l, s, o)); pendingCharts = []; }
   app.addEventListener('click', (e) => {
-    const t = e.target.closest('.toggle-table'); if (!t) return;
-    const card = document.getElementById(t.dataset.card);
-    card.classList.toggle('show-table');
-    t.textContent = card.classList.contains('show-table') ? 'Show as chart' : 'Show as table';
-  });
-
-  // ---------- shared summaries ----------
-  function summarise(rows) {
-    const active = rows.filter((r) => !r.cancelled);
-    const delivered = active.filter((r) => r.delivered);
-    const pipelineRows = active.filter((r) => !r.delivered);
-    const qtyW = sum(active.filter((r) => r.delta != null && r.poQty), (r) => r.poQty);
-    const knownRates = state.model.procurement.filter((r) => r.eprRate);
-    const avgRate = knownRates.length ? sum(knownRates, (r) => r.eprRate) / knownRates.length : 8;
-    const missingRate = active.filter((r) => r.eprCommitted > 0 && !r.eprRate);
-    return {
-      committed: sum(rows, (r) => r.totalCommitted), baseC: sum(rows, (r) => r.baseCommitted), eprC: sum(rows, (r) => r.eprSavCommitted),
-      realised: sum(rows, (r) => r.totalRealised), baseR: sum(rows, (r) => r.baseRealised), eprR: sum(rows, (r) => r.eprSavRealised),
-      pending: sum(rows, (r) => r.pendingSaving),
-      ordered: sum(active, (r) => r.poQty), received: sum(delivered, (r) => r.dispatched || r.poQty),
-      pipeline: sum(pipelineRows, (r) => r.poQty),
-      eprCommittedMT: sum(active, (r) => r.eprCommitted), eprTransferredMT: sum(active, (r) => Math.min(r.eprTransferred, r.eprCommitted)),
-      avgDelta: qtyW ? sum(active.filter((r) => r.delta != null && r.poQty), (r) => r.delta * r.poQty) / qtyW : null,
-      poCount: active.length, cancelled: rows.length - active.length,
-      missingRate, missingRateMT: sum(missingRate, (r) => r.eprCommitted), avgRate,
-    };
-  }
-
-  function attentionItems(rows) {
-    const m = state.model, items = [];
-    const plants = m.stock.plants.filter((p) => !state.filters.plant || p.plant === state.filters.plant);
-    plants.forEach((p) => {
-      if (p.stock > p.capacity) items.push(['critical', `<b>${esc(p.plant)}</b>: current stock ${mt(p.stock)} is above tank capacity of ${mt(p.capacity)}.`]);
-      if (p.projected > p.capacity) items.push(['critical', `<b>${esc(p.plant)}</b>: incoming pipeline of ${mt(p.pipeline, 0)} will exceed storage capacity (${mt(p.capacity, 0)}) by <b>${mt(p.projected - p.capacity, 0)}</b>. Plan delivery sequencing or extra storage.`]);
-    });
-    const stale = rows.filter((r) => r.stage === 'Awaiting dispatch' && r.poDate && daysBetween(r.poDate, m.asOf) > AGE_ALERT_DAYS);
-    if (stale.length) items.push(['serious', `<b>${stale.length} PO${stale.length > 1 ? 's' : ''}</b> not dispatched more than ${AGE_ALERT_DAYS} days after release (${stale.map((r) => esc(r.id)).join(', ')}): ${mt(sum(stale, (r) => r.poQty), 0)}.`]);
-    const s = summarise(rows);
-    if (s.missingRate.length) {
-      const est = s.missingRateMT * s.avgRate / 100;
-      items.push(['serious', `<b>${s.missingRate.length} PO${s.missingRate.length > 1 ? 's' : ''}</b> carry ${mt(s.missingRateMT, 0)} of EPR credits but no EPR rate, so their EPR saving shows as ₹0. At ₹${inr(s.avgRate, 0)}/kg, committed savings are understated by about <b>${lakh(est)}</b>.`]);
+    const t = e.target.closest('.toggle-table');
+    if (t) {
+      const card = document.getElementById(t.dataset.card);
+      card.classList.toggle('show-table');
+      t.textContent = card.classList.contains('show-table') ? 'Show as chart' : 'Show as table';
+      return;
     }
-    const eprPend = rows.filter((r) => r.stage === 'Delivered – EPR pending');
-    if (eprPend.length) items.push(['warning', `<b>${eprPend.length} delivered PO${eprPend.length > 1 ? 's' : ''}</b> still await EPR credit transfer: ${mt(sum(eprPend, (r) => r.eprPending))} (${eprPend.map((r) => esc(r.id)).join(', ')}).`]);
-    const confirm = rows.filter((r) => r.stage === 'Arrived – confirm delivery');
-    if (confirm.length) items.push(['warning', `<b>${confirm.length} PO${confirm.length > 1 ? 's' : ''}</b> have an arrival date but are not marked Delivered (${confirm.map((r) => esc(r.id)).join(', ')}), so the stock is not counted at the plant yet.`]);
-    const review = m.checks.filter((c) => c.status !== 'PASS');
-    if (review.length) items.push(['info', `<b>${review.length} of ${m.checks.length}</b> workbook model checks need review. See the Data Checks tab.`]);
-    if (!items.length) items.push(['good', 'Nothing needs attention for the current selection.']);
-    return items;
+    const g = e.target.closest('[data-goto]');
+    if (g) {
+      e.preventDefault();
+      const [tab, stage, scope] = g.dataset.goto.split('|');
+      if (tab === 'sourcing') { state.po.stage = stage || ''; state.po.scope = scope || state.po.scope; }
+      setTab(tab);
+    }
+  });
+  app.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.matches('[data-goto]')) e.target.click(); });
+
+  // ---------- shared pieces ----------
+  function kpi(label, value, foot, meterPct, goto, delta) {
+    return `<div class="card kpi${goto ? ' tile' : ''}"${goto ? ` data-goto="${esc(goto)}" tabindex="0" role="link"` : ''}>
+      <div class="label">${esc(label)}</div><div class="value">${value}</div>${delta ? `<div class="delta-row">${delta}</div>` : ''}<div class="kfoot">${foot}</div>
+      ${meterPct != null ? `<div class="meter" role="img" aria-label="${Math.round(meterPct)}%"><span style="width:${Math.min(100, meterPct)}%"></span></div>` : ''}</div>`;
   }
-
-  // ---------- views ----------
-  function renderOverview() {
-    const rows = filtered(), s = summarise(rows), m = state.model;
-    const realisedPct = pct(s.realised, s.committed);
-    const byMonth = new Map();
-    rows.forEach((r) => { if (!r.month) return; const o = byMonth.get(r.month) || { r: 0, p: 0 }; o.r += r.totalRealised; o.p += r.pendingSaving; byMonth.set(r.month, o); });
-    const months = [...byMonth.keys()].sort();
-    const byRef = new Map();
-    rows.forEach((r) => { const o = byRef.get(r.supplierKey) || { name: r.supplier, r: 0, p: 0 }; o.r += r.totalRealised; o.p += r.pendingSaving; byRef.set(r.supplierKey, o); });
-    const refs = [...byRef.values()].filter((o) => o.r + o.p > 0).sort((a, b) => (b.r + b.p) - (a.r + a.p));
-    const savSeries = [{ label: 'Realised', color: '--series-1' }, { label: 'Pending realisation', color: '--series-2' }];
-
-    const stageCounts = STAGE_ORDER.map((st) => ({ st, rows: rows.filter((r) => r.stage === st) })).filter((x) => x.rows.length);
-    const maxQty = Math.max(1, ...stageCounts.map((x) => sum(x.rows, (r) => r.poQty)));
-    const plants = m.stock.plants.filter((p) => !state.filters.plant || p.plant === state.filters.plant);
-
-    app.innerHTML = `
-      <div class="card hero section">
-        <div>
-          <div class="label">Net savings committed</div>
-          <div class="big">₹${inr(s.committed, 1)} <span class="unit">lakh</span></div>
-          <div class="note">${s.poCount} active PO${s.poCount === 1 ? '' : 's'}${s.cancelled ? ` · ${s.cancelled} cancelled` : ''} · base-oil saving ${lakh(s.baseC)} + EPR saving ${lakh(s.eprC)}</div>
-        </div>
-        <div>
-          <div class="splitbar" role="img" aria-label="Realised ${realisedPct}% of committed savings">
-            <div style="flex:${Math.max(s.realised, 0)};background:var(--series-1)"></div>
-            <div style="flex:${Math.max(s.pending, 0)};background:var(--series-2)"></div>
-          </div>
-          <div class="split-legend">
-            <div class="item"><i class="swatch" style="background:var(--series-1)"></i><div><div class="v">${lakh(s.realised)} realised</div><div class="s">${realisedPct}% of committed · base ${lakh(s.baseR)} + EPR ${lakh(s.eprR)}</div></div></div>
-            <div class="item"><i class="swatch" style="background:var(--series-2)"></i><div><div class="v">${lakh(s.pending)} pending</div><div class="s">awaiting delivery and/or EPR credit transfer</div></div></div>
-          </div>
-        </div>
-      </div>
-
-      <div class="grid g-kpi section">
-        ${kpi('RRBO ordered', mt(s.ordered, 0), `${s.poCount} active POs`)}
-        ${kpi('Received at plants', mt(s.received, 1), `${pct(s.received, s.ordered)}% of ordered`, pct(s.received, s.ordered))}
-        ${kpi('In pipeline', mt(s.pipeline, 0), 'ordered, not yet delivered')}
-        ${kpi('EPR credits transferred', mt(s.eprTransferredMT, 0), `of ${mt(s.eprCommittedMT, 0)} committed (${pct(s.eprTransferredMT, s.eprCommittedMT)}%)`, pct(s.eprTransferredMT, s.eprCommittedMT))}
-        ${kpi('Avg. discount vs virgin base oil', s.avgDelta == null ? '–' : '₹' + inr(s.avgDelta, 1) + '<span class="unit"> /kg</span>', 'weighted by PO quantity')}
-      </div>
-
-      <div class="grid g-2 section">
-        <div class="card"><h3>Needs attention</h3><p class="hint">Generated from the workbook as of ${fdate(m.asOf)}</p>
-          <ul class="attention">${attentionItems(rows).map(([k, t]) => `<li>${pill(k, { critical: 'Critical', serious: 'Action', warning: 'Follow up', info: 'Info', good: 'OK' }[k])}<span class="txt">${t}</span></li>`).join('')}</ul>
-        </div>
-        <div class="card"><h3>PO progress</h3><p class="hint">Number of POs and quantity (MT) at each stage</p>
-          <div class="barlist">${stageCounts.map((x) => `<div class="row"><span class="name">${pill(STAGE_KIND[x.st], x.st)}</span>
-            <span class="track"><span class="fill" style="display:block;width:${(sum(x.rows, (r) => r.poQty) / maxQty) * 100}%"></span></span>
-            <span class="num">${x.rows.length} · ${inr(sum(x.rows, (r) => r.poQty), 0)}</span></div>`).join('')}</div>
-          <h3 style="margin-top:18px">Plant storage</h3><p class="hint">Current stock and stock once the pipeline arrives, against tank capacity</p>
-          ${plants.map(plantMini).join('') || '<p class="muted">No plant stock data.</p>'}
-        </div>
-      </div>
-
-      <div class="grid g-2 section">
-        ${chartCard('chMonth', 'Savings by entry month', 'Committed net savings (₹ lakh), split into realised and pending', months.map(fmonth), [
-          { ...savSeries[0], data: months.map((k) => byMonth.get(k).r) }, { ...savSeries[1], data: months.map((k) => byMonth.get(k).p) }], { stacked: true, unit: 'L' })}
-        ${chartCard('chRef', 'Savings by re-refiner', 'Committed net savings (₹ lakh), largest first', refs.map((o) => o.name), [
-          { ...savSeries[0], data: refs.map((o) => o.r) }, { ...savSeries[1], data: refs.map((o) => o.p) }], { stacked: true, unit: 'L', horizontal: true })}
-      </div>`;
-
-    barChart($('#chMonth'), months.map(fmonth), [{ ...savSeries[0], data: months.map((k) => byMonth.get(k).r) }, { ...savSeries[1], data: months.map((k) => byMonth.get(k).p) }], { stacked: true, unit: 'L' });
-    barChart($('#chRef'), refs.map((o) => o.name), [{ ...savSeries[0], data: refs.map((o) => o.r) }, { ...savSeries[1], data: refs.map((o) => o.p) }], { stacked: true, unit: 'L', horizontal: true });
+  /** Small "▲ 12 MT vs Oct" badge. */
+  function deltaBadge(cur, prev, prevLabel, fmt) {
+    if (prev == null || !selMonth()) return '';
+    const d = cur - prev;
+    if (Math.abs(d) < 0.005) return `<span class="delta flat">same as ${esc(prevLabel)}</span>`;
+    return `<span class="delta ${d > 0 ? 'up' : 'down'}">${d > 0 ? '▲' : '▼'} ${fmt(Math.abs(d))} vs ${esc(prevLabel)}</span>`;
   }
-
-  function kpi(label, value, foot, meterPct) {
-    return `<div class="card kpi"><div class="label">${esc(label)}</div><div class="value">${value}</div><div class="kfoot">${foot}</div>
-      ${meterPct != null ? `<div class="meter" role="img" aria-label="${meterPct}%"><span style="width:${Math.min(100, meterPct)}%"></span></div>` : ''}</div>`;
-  }
+  const plainMT = (v) => inr(v, v < 10 && v % 1 ? 1 : 0) + ' MT';
+  const miniStat = (label, value) => `<div class="mini"><div class="label">${esc(label)}</div><div class="v">${value}</div></div>`;
 
   function plantStatus(p) {
     if (p.stock > p.capacity) return pill('critical', 'Over capacity now');
-    if (p.projected > p.capacity) return pill('serious', 'Pipeline exceeds capacity');
+    if (p.projected > p.capacity) return pill('serious', 'Open POs exceed free space');
     if (p.capacity && p.projected / p.capacity > 0.85) return pill('warning', 'Nearly full');
     return pill('good', 'Within capacity');
   }
@@ -307,55 +260,205 @@
   function capMeter(p) {
     const scale = Math.max(p.capacity, p.projected, p.stock, 1);
     const w = (v) => (v / scale) * 100;
-    return `<div class="meter-label" style="margin-top:6px"><span>Stock now: <b>${mt(p.stock)}</b> (${pct(p.stock, p.capacity)}% full)</span></div>
+    return `<div class="meter-label" style="margin-top:6px"><span>Stock now: <b>${mt(p.stock)}</b> (${pct(p.stock, p.capacity)}% full)</span><span>${mt(Math.max(0, p.capacity - p.stock), 1)} free</span></div>
       <div class="cap-meter" role="img" aria-label="Stock ${mt(p.stock)} of ${mt(p.capacity)} capacity">
         <div class="fill" style="width:${w(p.stock)}%;background:var(--series-1)"></div>
         <div class="cap-line" style="left:${w(p.capacity)}%" title="Capacity ${mt(p.capacity)}"></div></div>
-      <div class="meter-label" style="margin-top:10px"><span>After pipeline arrives: <b>${mt(p.projected, 0)}</b> (${mt(p.pipeline, 0)} incoming)</span>
+      <div class="meter-label" style="margin-top:10px"><span>If all open POs arrive: <b>${mt(p.projected, 0)}</b> (${mt(p.pipeline, 0)} incoming)</span>
         <span>${p.projected > p.capacity ? `<b style="color:var(--critical)">${mt(p.projected - p.capacity, 0)} over</b>` : `${mt(p.capacity - p.projected, 0)} free`}</span></div>
       <div class="cap-meter" role="img" aria-label="Projected ${mt(p.projected)} against ${mt(p.capacity)} capacity">
         <div class="fill" style="width:${w(p.stock)}%;background:var(--series-1)"></div>
         <div class="fill" style="left:calc(${w(p.stock)}% + 2px);width:max(0px, calc(${w(p.pipeline)}% - 2px));background:var(--series-2);border-radius:0 6px 6px 0"></div>
         <div class="cap-line" style="left:${w(p.capacity)}%" title="Capacity ${mt(p.capacity)}"></div></div>
-      <div class="legend" style="margin-top:6px"><span><i class="swatch" style="background:var(--series-1)"></i>In tank</span><span><i class="swatch" style="background:var(--series-2)"></i>Pipeline</span><span><i class="swatch" style="background:var(--text-primary);width:3px"></i>Capacity</span></div>`;
+      <div class="legend" style="margin-top:6px"><span><i class="swatch" style="background:var(--series-1)"></i>In tank</span><span><i class="swatch" style="background:var(--series-2)"></i>Open POs</span><span><i class="swatch" style="background:var(--text-primary);width:3px"></i>Capacity</span></div>`;
   }
 
-  // ---------- PO tracker ----------
+  /** Average monthly RRBO use per plant over the last 3 months that have blend entries. */
+  function runRate(plant) {
+    const u = state.model.stock.usage.filter((x) => !plant || x.plant === plant);
+    const months = [...new Set(u.map((x) => x.month))].sort((a, b) => b - a).slice(0, 3);
+    if (!months.length) return { perMonth: 0, months: [] };
+    return { perMonth: sum(u.filter((x) => months.includes(x.month)), (x) => x.mt) / months.length, months };
+  }
+
+  /** Week-by-week stock projection for a plant: open POs arrive on their expected dates, use continues at the run-rate. */
+  function projection(p) {
+    const m = state.model, start = +m.asOf;
+    const open = openPOs(m.procurement.filter((r) => r.plant === p.plant));
+    const perWeek = (runRate(p.plant).perMonth * 12) / 52;
+    const weeks = [];
+    let stock = p.stock;
+    for (let i = 0; i < WEEKS_AHEAD; i++) {
+      const from = start + i * 7 * DAY, to = from + 7 * DAY;
+      const arr = open.filter((r) => { const t = r.expectedDate ? +r.expectedDate : null; return t != null && (i === 0 ? t < to : t >= from && t < to); });
+      const inQty = sum(arr, (r) => r.balance);
+      const use = Math.min(stock + inQty, perWeek);
+      const end = stock + inQty - use;
+      weeks.push({ from: new Date(from), start: stock, inQty, use, end, pos: arr, over: end > p.capacity });
+      stock = end;
+    }
+    return { weeks, perWeek };
+  }
+
+  function attentionItems(rows) {
+    const m = state.model, items = [];
+    m.stock.plants.filter(inPlant).forEach((p) => {
+      if (p.stock > p.capacity) items.push(['critical', `<b>${esc(p.plant)}</b>: current stock ${mt(p.stock)} is above tank capacity of ${mt(p.capacity)}.`, 'plant']);
+      const first = projection(p).weeks.find((w) => w.over);
+      if (first) items.push(['critical', `<b>${esc(p.plant)}</b>: on expected arrival dates, stock goes over the ${mt(p.capacity, 0)} tank capacity in the week of <b>${fshort(first.from)}</b> (about ${mt(first.end, 0)}). Stagger deliveries or arrange extra storage.`, 'plant']);
+      else if (p.projected > p.capacity) items.push(['serious', `<b>${esc(p.plant)}</b>: open POs of ${mt(p.pipeline, 0)} are more than the free tank space (${mt(Math.max(0, p.capacity - p.stock), 0)}).`, 'plant']);
+    });
+    const overdue = rows.filter((r) => r.overdue);
+    if (overdue.length) items.push(['serious', `<b>${overdue.length} open PO${overdue.length > 1 ? 's are' : ' is'} past ${overdue.length > 1 ? 'their' : 'its'} expected arrival date</b> (${overdue.map((r) => esc(r.id)).join(', ')}): ${mt(sum(overdue, (r) => r.balance), 0)} still to come.`, 'sourcing|overdue|all']);
+    const stale = rows.filter((r) => r.stage === 'Awaiting dispatch' && r.poDate && daysBetween(r.poDate, m.asOf) > AGE_ALERT_DAYS);
+    if (stale.length) items.push(['serious', `<b>${stale.length} PO${stale.length > 1 ? 's' : ''}</b> not dispatched more than ${AGE_ALERT_DAYS} days after release (${stale.map((r) => esc(r.id)).join(', ')}): ${mt(sum(stale, (r) => r.poQty), 0)}.`, 'sourcing|Awaiting dispatch|all']);
+    const active = rows.filter((r) => !r.cancelled);
+    const knownRates = m.procurement.filter((r) => r.eprRate);
+    const avgRate = knownRates.length ? sum(knownRates, (r) => r.eprRate) / knownRates.length : 8;
+    const missingRate = active.filter((r) => r.eprCommitted > 0 && !r.eprRate);
+    if (missingRate.length) {
+      const est = sum(missingRate, (r) => r.eprCommitted) * avgRate / 100;
+      items.push(['serious', `<b>${missingRate.length} PO${missingRate.length > 1 ? 's' : ''}</b> carry ${mt(sum(missingRate, (r) => r.eprCommitted), 0)} of EPR credits but no EPR rate, so their EPR saving shows as ₹0. At ₹${inr(avgRate, 0)}/kg, committed savings are understated by about <b>${lakh(est)}</b>.`, 'checks']);
+    }
+    const eprPend = rows.filter((r) => r.stage === 'Delivered – EPR pending');
+    if (eprPend.length) items.push(['warning', `<b>${eprPend.length} delivered PO${eprPend.length > 1 ? 's' : ''}</b> still await EPR credit transfer: ${mt(sum(eprPend, (r) => r.eprPending))} (${eprPend.map((r) => esc(r.id)).join(', ')}).`, 'sourcing|Delivered – EPR pending|all']);
+    const confirm = rows.filter((r) => r.stage === 'Arrived – confirm delivery');
+    if (confirm.length) items.push(['warning', `<b>${confirm.length} PO${confirm.length > 1 ? 's' : ''}</b> have an arrival date but are not marked Delivered (${confirm.map((r) => esc(r.id)).join(', ')}), so the stock is not counted at the plant yet.`, 'sourcing|Arrived – confirm delivery|all']);
+    const lastBlend = m.stock.usage.filter(inPlant).reduce((a, u) => (!a || u.date > a ? u.date : a), null);
+    if (lastBlend && daysBetween(lastBlend, m.asOf) > 14) items.push(['warning', `No blends logged${state.filters.plant ? ' at ' + esc(state.filters.plant) : ''} since <b>${fdate(lastBlend)}</b> (${daysBetween(lastBlend, m.asOf)} days before the as-of date). Plant stock is overstated until the blend log is brought up to date.`, 'consumption']);
+    const review = m.checks.filter((c) => c.status !== 'PASS');
+    if (review.length) items.push(['info', `<b>${review.length} of ${m.checks.length}</b> workbook model checks need review.`, 'checks']);
+    if (!items.length) items.push(['good', 'Nothing needs attention for the current selection.', '']);
+    return items;
+  }
+  const attentionList = (items) => `<ul class="attention">${items.map(([k, t, g]) => `<li>${pill(k, { critical: 'Critical', serious: 'Action', warning: 'Follow up', info: 'Info', good: 'OK' }[k])}<span class="txt">${t}${g ? ` <a href="#" class="go no-print" data-goto="${esc(g)}">View</a>` : ''}</span></li>`).join('')}</ul>`;
+
+  // ---------- 1. Summary ----------
+  function renderSummary() {
+    const m = state.model, all = posInScope(), sm = selMonth();
+    const pm = sm ? addMonths(sm, -1) : null, pmL = pm ? MONTHS[new Date(pm).getUTCMonth()] : '';
+    const raised = (mo) => all.filter((r) => !r.cancelled && (mo == null || r.month === mo));
+    const arrived = (mo) => all.filter((r) => r.delivered && r.arrivalDate && (mo == null || monthOf(r.arrivalDate) === mo));
+    const cur = raised(sm), prev = pm ? raised(pm) : null;
+    const arrCur = arrived(sm), arrPrev = pm ? arrived(pm) : null;
+    const open = openPOs(all), overdue = open.filter((r) => r.overdue);
+    const coll = m.collections.filter((c) => inMonth(c.month));
+    const committed = sum(cur, (r) => r.totalCommitted), realised = sum(cur, (r) => r.totalRealised);
+    const eprC = sum(cur, (r) => r.eprCommitted), eprT = sum(cur, (r) => Math.min(r.eprTransferred, r.eprCommitted));
+    const scopeTxt = sm ? 'month' : 'all';
+    const end = sm || monthOf(m.asOf);
+    const trendMonths = Array.from({ length: 6 }, (_, i) => addMonths(end, i - 5));
+    const trend = [
+      { label: 'Ordered (POs raised)', color: '--series-1', data: trendMonths.map((mo) => sum(raised(mo), (r) => r.poQty)) },
+      { label: 'Arrived at plants', color: '--series-3', data: trendMonths.map((mo) => sum(arrived(mo), (r) => r.received)) },
+    ];
+    const byRef = new Map();
+    cur.forEach((r) => { const o = byRef.get(r.supplierKey) || { name: r.supplier, r: 0, p: 0 }; o.r += r.totalRealised; o.p += r.pendingSaving; byRef.set(r.supplierKey, o); });
+    const refs = [...byRef.values()].filter((o) => o.r + o.p > 0).sort((a, b) => (b.r + b.p) - (a.r + a.p));
+    const plants = m.stock.plants.filter(inPlant);
+
+    root.innerHTML = `
+      <h2 class="section-title">Sourcing in ${esc(monthLabel())} <small>${state.filters.plant ? esc(state.filters.plant) + ' · ' : ''}select a tile to see the POs behind it</small></h2>
+      <div class="grid g-kpi section">
+        ${kpi('RRBO ordered', mt(sum(cur, (r) => r.poQty), 0), `${cur.length} PO${cur.length === 1 ? '' : 's'} raised`, null, `sourcing||${scopeTxt}`, prev ? deltaBadge(sum(cur, (r) => r.poQty), sum(prev, (r) => r.poQty), pmL, plainMT) : '')}
+        ${kpi('Arrived at plants', mt(sum(arrCur, (r) => r.received), 1), `${arrCur.length} deliver${arrCur.length === 1 ? 'y' : 'ies'}, by arrival date`, null, 'plant', arrPrev ? deltaBadge(sum(arrCur, (r) => r.received), sum(arrPrev, (r) => r.received), pmL, plainMT) : '')}
+        ${kpi('Still to arrive (all open POs)', mt(sum(open, (r) => r.balance), 0), `${open.length} open PO${open.length === 1 ? '' : 's'}${overdue.length ? ` · <b class="overdue">${overdue.length} past expected date</b>` : ''}`, null, 'sourcing|open|all')}
+        ${kpi('Savings committed', lakh(committed), `on POs raised in ${esc(monthLabel())}`, null, `sourcing||${scopeTxt}`)}
+        ${kpi('Savings realised', lakh(realised), `${pct(realised, committed)}% of committed · ${lakh(committed - realised)} pending`, pct(realised, committed), `sourcing||${scopeTxt}`)}
+        ${kpi('EPR credits transferred', mt(eprT, 0), `of ${mt(eprC, 0)} committed on these POs`, pct(eprT, eprC), `sourcing||${scopeTxt}`)}
+      </div>
+
+      <div class="grid g-2 section">
+        <div class="card"><h3>Needs attention</h3><p class="hint">Worked out from the workbook as of ${fdate(m.asOf)}</p>${attentionList(attentionItems(all))}</div>
+        <div class="card"><h3>Plant storage now</h3><p class="hint">Stock in tank and stock if every open PO arrives, against tank capacity</p>
+          ${plants.map(plantMini).join('') || '<p class="muted">No plant stock data.</p>'}
+          <p class="small no-print"><a href="#" class="go" data-goto="plant">Arrival dates and week-by-week stock</a></p>
+        </div>
+      </div>
+
+      <div class="grid g-2 section">
+        ${chartCard('chTrend', 'Sourcing trend, last 6 months', 'RRBO ordered (by PO month) and arrived at plants (by arrival date), MT', trendMonths.map(fmonth), trend, {})}
+        <div class="card tile" data-goto="collection" tabindex="0" role="link"><h3>Used-oil collection in ${esc(monthLabel())}</h3><p class="hint">Select to see where it came from</p>
+          <div class="grid g-mini">
+            ${miniStat('Used oil collected', mt(sum(coll, (c) => c.usedOilMT), 1))}
+            ${miniStat('Pickups', String(coll.length))}
+            ${miniStat('EPR credits expected', mt(sum(coll, (c) => c.eprExpected), 1))}
+            ${miniStat('Open leads', String(m.leads.filter((l) => !/collected|lost/i.test(l.status)).length))}
+          </div>
+          ${coll.length ? `<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>From</th><th>Re-refiner</th><th class="n">MT</th></tr></thead><tbody>${coll.slice(0, 6).map((c) => `<tr><td>${esc(c.source)}</td><td>${esc(c.refiner)}</td><td class="n">${inr(c.usedOilMT, 2)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No collections recorded for this month.</p>'}
+        </div>
+      </div>
+
+      <div class="grid g-2 section">
+        ${refs.length ? chartCard('chRef', 'Savings by re-refiner', `Committed net savings on POs raised in ${esc(monthLabel())} (₹ lakh)`, refs.map((o) => o.name), [
+          { label: 'Realised', color: '--series-1', data: refs.map((o) => o.r) }, { label: 'Pending realisation', color: '--series-2', data: refs.map((o) => o.p) }], { stacked: true, unit: 'L', horizontal: true }) : ''}
+        ${eprMeterCard()}
+      </div>`;
+  }
+
+  /** EPR credits secured so far against the OEM liability, when liability figures are available. */
+  function eprMeterCard() {
+    const m = state.model, L = m.oemLiability;
+    const fromPOs = sum(m.procurement.filter((r) => !r.cancelled), (r) => r.eprCommitted);
+    const fromColl = sum(m.collections, (c) => c.eprCommitted);
+    const transferred = sum(m.procurement, (r) => Math.min(r.eprTransferred, r.eprCommitted)) + sum(m.collections, (c) => c.eprTransferred);
+    const secured = fromPOs + fromColl;
+    if (!L) return `<div class="card"><h3>EPR credits secured</h3><p class="hint">All POs and collections to date</p>
+      <div class="grid g-mini">${miniStat('Committed', mt(secured, 0))}${miniStat('Transferred', mt(transferred, 0))}</div>
+      <p class="small muted">Add an OEM liability table to the workbook to compare these with the EPR obligation. See the OEM Liability tab.</p></div>`;
+    const total = L.total || sum(L.rows, (r) => r.liability);
+    return `<div class="card tile" data-goto="oem" tabindex="0" role="link"><h3>EPR credits secured vs liability</h3><p class="hint">All POs and collections to date, against ${esc(L.periodLabel || 'the EPR liability')}</p>
+      <div class="meter-label"><span>Committed <b>${mt(secured, 0)}</b> · transferred <b>${mt(transferred, 0)}</b></span><span>${inr(secured / total * 100, 1)}% of ${mt(total, 0)}</span></div>
+      <div class="cap-meter"><div class="fill" style="width:${Math.min(100, secured / total * 100)}%;background:var(--series-2)"></div><div class="fill" style="width:${Math.min(100, transferred / total * 100)}%;background:var(--series-1)"></div></div>
+      <div class="legend" style="margin-top:6px"><span><i class="swatch" style="background:var(--series-1)"></i>Transferred</span><span><i class="swatch" style="background:var(--series-2)"></i>Committed, not yet transferred</span></div>
+      <p class="small muted">Liability figures: ${esc(L.source)}.</p></div>`;
+  }
+
+  // ---------- 2. Sourcing (POs) ----------
+  const expCell = (r) => {
+    if (r.cancelled) return '–';
+    if (r.delivered) return `<span class="nowrap">${fdate(r.arrivalDate)}</span><div class="muted small">arrived${r.leadDays != null ? ` · ${r.leadDays} days` : ''}</div>`;
+    if (!r.expectedDate) return '–';
+    return `<span class="nowrap${r.overdue ? ' overdue' : ''}">${fdate(r.expectedDate)}</span><div class="muted small">${r.overdue ? '<b class="overdue">past due</b> · ' : ''}${r.expectedEst ? 'estimate' : 'from workbook'}</div>`;
+  };
   function stepsHtml(r) {
-    const dispatched = r.delivered || (r.dispatched && r.dispatched > 0);
+    if (r.cancelled) return '';
+    const fullySent = r.delivered || (r.dispatched && r.dispatched >= r.poQty * 0.97);
     const eprDone = r.eprCommitted > 0 && r.eprPending <= 0.01;
     const eprPart = r.eprTransferred > 0 && !eprDone;
     const dot = (done, part, label) => `<span class="dot ${done ? 'done' : part ? 'part' : ''}" title="${label}: ${done ? 'done' : part ? 'partly' : 'not yet'}"></span>`;
     const bar = (done) => `<span class="bar ${done ? 'done' : ''}"></span>`;
-    if (r.cancelled) return '<span class="muted small">Cancelled</span>';
-    return `<span class="steps" aria-label="PO released, dispatched ${dispatched ? 'yes' : 'no'}, delivered ${r.delivered ? 'yes' : 'no'}, EPR ${eprDone ? 'transferred' : eprPart ? 'partly transferred' : 'pending'}">
-      ${dot(true, false, 'PO released')}${bar(dispatched)}${dot(dispatched, false, 'Dispatched')}${bar(r.delivered)}${dot(r.delivered, r.stage === 'Arrived – confirm delivery', 'Delivered')}${bar(eprDone)}${dot(eprDone, eprPart, 'EPR transferred')}</span>`;
+    return `<span class="steps" aria-label="PO released, dispatched ${fullySent ? 'yes' : r.dispatched ? 'partly' : 'no'}, delivered ${r.delivered ? 'yes' : 'no'}, EPR ${eprDone ? 'transferred' : eprPart ? 'partly transferred' : 'pending'}">
+      ${dot(true, false, 'PO released')}${bar(fullySent || r.dispatched)}${dot(fullySent, !!r.dispatched, 'Dispatched')}${bar(r.delivered)}${dot(r.delivered, r.stage === 'Arrived – confirm delivery', 'Delivered')}${bar(eprDone)}${dot(eprDone, eprPart, 'EPR transferred')}</span>`;
   }
-
   const PO_COLS = [
     ['id', 'Entry / PO no.', (r) => `<b>${esc(r.id)}</b><div class="muted small nowrap">${esc(r.po)}</div>`],
     ['supplier', 'Re-refiner', (r) => esc(r.supplier)],
-    ['plant', 'Plant · grade', (r) => `${esc(r.plant)}<div class="muted small">Grade ${esc(r.grade) || '–'}</div>`],
+    ['plant', 'Plant', (r) => `${esc(r.plant)}<div class="muted small">Grade ${esc(r.grade) || '–'}</div>`],
     ['poDate', 'PO date', (r) => `<span class="nowrap">${r.poDate ? fdate(r.poDate) : esc(r.poDateRaw) || '–'}</span>`],
-    ['age', 'Age (days)', (r) => (r.age == null ? '–' : r.age), 'n'],
     ['poQty', 'PO qty (MT)', (r) => inr(r.poQty, 1), 'n'],
-    ['dispatched', 'Recd. / disp. (MT)', (r) => (r.dispatched == null ? '–' : inr(r.dispatched, 2)), 'n'],
-    ['progress', 'Progress', stepsHtml],
-    ['delta', 'Saving ₹/kg', (r) => (r.delta == null ? '–' : inr(r.delta, 1)), 'n'],
-    ['totalCommitted', 'Committed (₹ L)', (r) => inr(r.totalCommitted, 2), 'n'],
-    ['totalRealised', 'Realised (₹ L)', (r) => inr(r.totalRealised, 2), 'n'],
-    ['stage', 'Status', (r) => pill(STAGE_KIND[r.stage], r.stage) + (r.flags.length ? ` <span class="flag" title="${esc(r.flags.join('\n'))}" aria-label="Data issue">⚑</span>` : '')],
+    ['received', 'Received (MT)', (r) => (r.received ? inr(r.received, 2) : r.inTransit ? `<span class="muted">${inr(r.inTransit, 2)} sent</span>` : '–'), 'n'],
+    ['balance', 'Balance (MT)', (r) => (r.cancelled ? '–' : inr(r.balance, 1)), 'n'],
+    ['expectedDate', 'Arrival', expCell],
+    ['eprCommitted', 'EPR transferred / committed (MT)', (r) => `${inr(Math.min(r.eprTransferred, r.eprCommitted), 0)} / ${inr(r.eprCommitted, 0)}`, 'n'],
+    ['totalCommitted', 'Saving committed / realised (₹ L)', (r) => `${inr(r.totalCommitted, 2)} / ${inr(r.totalRealised, 2)}<div>${pill(REAL_KIND[r.realisation], r.realisation)}</div>`, 'n'],
+    ['stage', 'Status', (r) => pill(STAGE_KIND[r.stage], r.stage) + (r.flags.length ? ` <span class="flag" title="${esc(r.flags.join('\n'))}" aria-label="Data issue">⚑</span>` : '') + `<div style="margin-top:4px">${stepsHtml(r)}</div>`],
   ];
 
-  function renderPOs() {
-    const m = state.model;
-    let rows = filtered().map((r) => Object.assign(r, { age: r.poDate && !r.delivered && !r.cancelled ? daysBetween(r.poDate, m.asOf) : null }));
+  function renderSourcing() {
+    const m = state.model, ps = state.po, sm = selMonth();
+    const base = posInScope();
+    const scope = sm ? ps.scope : 'all';
+    const scoped = base.filter((r) => scope === 'all' || (scope === 'month' ? r.month === sm : r.month < sm));
+    let rows = scoped.slice();
     const counts = {}; rows.forEach((r) => { counts[r.stage] = (counts[r.stage] || 0) + 1; });
-    const ps = state.po;
-    if (ps.stage) rows = rows.filter((r) => r.stage === ps.stage);
+    const nOpen = openPOs(rows).length, nOver = rows.filter((r) => r.overdue).length;
+    if (ps.stage === 'open') rows = openPOs(rows);
+    else if (ps.stage === 'overdue') rows = rows.filter((r) => r.overdue);
+    else if (ps.stage) rows = rows.filter((r) => r.stage === ps.stage);
     if (ps.q) { const q = ps.q.toLowerCase(); rows = rows.filter((r) => [r.id, r.po, r.supplier, r.plant, r.remark, r.grade].join(' ').toLowerCase().includes(q)); }
     rows.sort((a, b) => {
-      const k = ps.sort === 'progress' ? 'stage' : ps.sort;
+      const k = ps.sort;
       let x = a[k], y = b[k];
       if (k === 'stage') { x = STAGE_ORDER.indexOf(x); y = STAGE_ORDER.indexOf(y); }
       if (x instanceof Date) x = +x; if (y instanceof Date) y = +y;
@@ -363,45 +466,113 @@
       return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true })) * ps.dir;
     });
     state.poRows = rows;
-    const total = (k) => inr(sum(rows, (r) => r[k]), k === 'poQty' ? 1 : 2);
-    app.innerHTML = `
-      <div class="toolbar">
+    const act = scoped.filter((r) => !r.cancelled);
+    const recv = sum(act, (r) => r.received), transit = sum(act.filter((r) => !r.delivered), (r) => r.inTransit);
+    const ordered = sum(act, (r) => r.poQty), notSent = Math.max(0, ordered - recv - transit);
+    const scopeName = scope === 'month' ? 'POs raised in ' + fmonth(sm) : scope === 'before' ? 'POs raised before ' + fmonth(sm) : 'all POs';
+    const chip = (val, label, n, key) => `<button class="chip" data-${key}="${esc(val)}" aria-pressed="${(key === 'stage' ? ps.stage : scope) === val}">${esc(label)}${n != null ? `<b>${n}</b>` : ''}</button>`;
+
+    root.innerHTML = `
+      ${sm ? `<div class="chips section no-print" role="group" aria-label="Which POs">${chip('month', 'Raised in ' + fmonth(sm), base.filter((r) => r.month === sm).length, 'scope')}${chip('before', 'Earlier months', base.filter((r) => r.month < sm).length, 'scope')}${chip('all', 'All POs', base.length, 'scope')}</div>` : ''}
+      <div class="card hero section">
+        <div>
+          <div class="label">RRBO ordered · ${esc(scopeName)}</div>
+          <div class="big">${inr(ordered, 0)} <span class="unit">MT</span></div>
+          <div class="note">${act.length} active PO${act.length === 1 ? '' : 's'} · ${lakh(sum(act, (r) => r.totalCommitted))} saving committed, ${lakh(sum(act, (r) => r.totalRealised))} realised</div>
+        </div>
+        <div>
+          <div class="splitbar" role="img" aria-label="Received ${pct(recv, ordered)}%, dispatched ${pct(transit, ordered)}%, not yet dispatched ${pct(notSent, ordered)}%">
+            <div style="flex:${recv};background:var(--series-1)"></div><div style="flex:${transit};background:var(--series-3)"></div><div style="flex:${notSent};background:var(--series-2)"></div>
+          </div>
+          <div class="split-legend">
+            <div class="item"><i class="swatch" style="background:var(--series-1)"></i><div><div class="v">${mt(recv, 1)} received</div><div class="s">${pct(recv, ordered)}% · Delivered = Yes</div></div></div>
+            <div class="item"><i class="swatch" style="background:var(--series-3)"></i><div><div class="v">${mt(transit, 1)} dispatched</div><div class="s">${pct(transit, ordered)}% · sent, delivery not confirmed</div></div></div>
+            <div class="item"><i class="swatch" style="background:var(--series-2)"></i><div><div class="v">${mt(notSent, 1)} not dispatched</div><div class="s">${pct(notSent, ordered)}% · still with re-refiners</div></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="toolbar no-print">
         <input type="search" id="poSearch" placeholder="Search PO, re-refiner, remark…" value="${esc(ps.q)}" aria-label="Search POs">
         <div class="chips" role="group" aria-label="Filter by status">
-          <button class="chip" data-stage="" aria-pressed="${!ps.stage}">All<b>${Object.values(counts).reduce((a, b) => a + b, 0)}</b></button>
-          ${STAGE_ORDER.filter((s) => counts[s]).map((s) => `<button class="chip" data-stage="${esc(s)}" aria-pressed="${ps.stage === s}">${esc(s)}<b>${counts[s]}</b></button>`).join('')}
+          ${chip('', 'All', scoped.length, 'stage')}
+          ${nOpen ? chip('open', 'Still to arrive', nOpen, 'stage') : ''}
+          ${nOver ? chip('overdue', 'Past expected date', nOver, 'stage') : ''}
+          ${STAGE_ORDER.filter((s) => counts[s]).map((s) => chip(s, s, counts[s], 'stage')).join('')}
         </div>
         <span style="flex:1"></span>
         <button class="btn" id="csvBtn">${FRAMED ? 'Copy as CSV' : 'Download CSV'}</button>
       </div>
       <div class="table-wrap"><table>
         <thead><tr>${PO_COLS.map(([k, l, , c]) => `<th class="sortable ${c || ''}" data-sort="${k}">${esc(l)} <span class="arrow">${ps.sort === k ? (ps.dir > 0 ? '▲' : '▼') : ''}</span></th>`).join('')}</tr></thead>
-        <tbody>${rows.map((r) => `<tr class="clickable" data-id="${esc(r.id)}" tabindex="0">${PO_COLS.map(([, , f, c]) => `<td class="${c || ''}">${f(r)}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${PO_COLS.length}" class="muted">No POs match the current filters.</td></tr>`}</tbody>
-        <tfoot><tr><td colspan="5">Total (${rows.length} rows)</td><td class="n">${total('poQty')}</td><td class="n">${inr(sum(rows, (r) => r.dispatched), 2)}</td><td></td><td></td><td class="n">${total('totalCommitted')}</td><td class="n">${total('totalRealised')}</td><td></td></tr></tfoot>
+        <tbody>${rows.map((r) => `<tr class="clickable" data-id="${esc(r.id)}" tabindex="0">${PO_COLS.map(([, , f, c]) => `<td class="${c || ''}">${f(r)}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${PO_COLS.length}" class="muted">No POs match the current selection.</td></tr>`}</tbody>
+        <tfoot><tr><td colspan="4">Total (${rows.length} PO${rows.length === 1 ? '' : 's'})</td><td class="n">${inr(sum(rows, (r) => r.poQty), 1)}</td><td class="n">${inr(sum(rows, (r) => r.received), 2)}</td><td class="n">${inr(sum(rows, (r) => r.balance), 1)}</td><td></td>
+          <td class="n">${inr(sum(rows, (r) => Math.min(r.eprTransferred, r.eprCommitted)), 0)} / ${inr(sum(rows, (r) => r.eprCommitted), 0)}</td><td class="n">${inr(sum(rows, (r) => r.totalCommitted), 2)} / ${inr(sum(rows, (r) => r.totalRealised), 2)}</td><td></td></tr></tfoot>
       </table></div>
-      <p class="muted small">Progress dots: PO released → dispatched → delivered at plant → EPR credits transferred (half-filled = partly). Click a row for full details. ⚑ marks a data issue in the workbook row. Age = days since PO release for undelivered POs (as of ${fdate(m.asOf)}).</p>`;
+      <p class="muted small">Arrival: for delivered POs, the arrival date from the Plant Stock sheet. For open POs, the workbook's <i>Expected Delivery Date</i> column if it has one, otherwise an estimate: PO date plus the re-refiner's average delivery time so far (${m.overallLead != null ? 'all-PO average ' + Math.round(m.overallLead) + ' days' : '30 days if there is no history'}). Progress dots: PO released → dispatched → delivered → EPR transferred. Select a row for details. ⚑ marks a data issue.</p>
 
-    $('#poSearch').addEventListener('input', (e) => { ps.q = e.target.value; const pos = e.target.selectionStart; renderPOs(); const el = $('#poSearch'); el.focus(); el.setSelectionRange(pos, pos); });
-    app.querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => { ps.stage = b.dataset.stage; renderPOs(); }));
-    app.querySelectorAll('th.sortable').forEach((th) => th.addEventListener('click', () => {
-      ps.dir = ps.sort === th.dataset.sort ? -ps.dir : 1; ps.sort = th.dataset.sort; renderPOs();
+      <h2 class="section-title">Re-refiner scorecard <small>${esc(scopeName)}${state.filters.plant ? ' · ' + esc(state.filters.plant) : ''}</small></h2>
+      ${scorecard(scoped)}`;
+
+    const search = root.querySelector('#poSearch');
+    if (search) search.addEventListener('input', (e) => { ps.q = e.target.value; const pos = e.target.selectionStart; renderSourcing(); const el = $('#poSearch'); el.focus(); el.setSelectionRange(pos, pos); });
+    root.querySelectorAll('.chip[data-stage]').forEach((b) => b.addEventListener('click', () => { ps.stage = b.dataset.stage; renderSourcing(); }));
+    root.querySelectorAll('.chip[data-scope]').forEach((b) => b.addEventListener('click', () => { ps.scope = b.dataset.scope; ps.stage = ''; renderSourcing(); }));
+    root.querySelectorAll('th.sortable').forEach((th) => th.addEventListener('click', () => {
+      ps.dir = ps.sort === th.dataset.sort ? -ps.dir : 1; ps.sort = th.dataset.sort; renderSourcing();
     }));
-    $('#csvBtn').addEventListener('click', exportCsv);
-    app.querySelectorAll('tr.clickable').forEach((tr) => {
+    const csv = root.querySelector('#csvBtn');
+    if (csv) csv.addEventListener('click', exportCsv);
+    bindPoRows();
+  }
+  function bindPoRows() {
+    root.querySelectorAll('tr.clickable[data-id]').forEach((tr) => {
       const open = () => showPO(state.model.procurement.find((r) => r.id === tr.dataset.id));
       tr.addEventListener('click', open);
       tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
     });
   }
 
+  function scorecard(rows) {
+    const by = new Map();
+    rows.filter((r) => !r.cancelled).forEach((r) => { const l = by.get(r.supplierKey) || []; l.push(r); by.set(r.supplierKey, l); });
+    const list = [...by.values()].map((l) => {
+      const del = l.filter((r) => r.delivered);
+      const leads = del.filter((r) => r.leadDays != null);
+      const priced = l.filter((r) => r.price != null && r.poQty);
+      const deltaW = l.filter((r) => r.delta != null && r.poQty);
+      return {
+        name: l[0].supplier, n: l.length, ordered: sum(l, (r) => r.poQty), received: sum(l, (r) => r.received), open: sum(openPOs(l), (r) => r.balance),
+        fill: del.length ? sum(del, (r) => r.received) / sum(del, (r) => r.poQty) : null,
+        lead: leads.length ? sum(leads, (r) => r.leadDays) / leads.length : null,
+        overdue: l.filter((r) => r.overdue).length,
+        price: priced.length ? sum(priced, (r) => r.price * r.poQty) / sum(priced, (r) => r.poQty) : null,
+        delta: deltaW.length ? sum(deltaW, (r) => r.delta * r.poQty) / sum(deltaW, (r) => r.poQty) : null,
+        eprC: sum(l, (r) => r.eprCommitted), eprT: sum(l, (r) => Math.min(r.eprTransferred, r.eprCommitted)),
+      };
+    }).sort((a, b) => b.ordered - a.ordered);
+    if (!list.length) return '<p class="muted">No POs in this selection.</p>';
+    return `<div class="table-wrap section"><table><thead><tr><th>Re-refiner</th><th class="n">POs</th><th class="n">Ordered (MT)</th><th class="n">Received (MT)</th><th class="n">Still to come (MT)</th>
+      <th class="n">Delivered vs PO qty</th><th class="n">Avg days PO → arrival</th><th class="n">Past expected date</th><th class="n">Avg price (₹/kg)</th><th class="n">Avg saving vs virgin (₹/kg)</th><th class="n">EPR transferred</th></tr></thead>
+      <tbody>${list.map((o) => `<tr><td>${esc(o.name)}</td><td class="n">${o.n}</td><td class="n">${inr(o.ordered, 1)}</td><td class="n">${inr(o.received, 1)}</td><td class="n">${inr(o.open, 1)}</td>
+        <td class="n">${o.fill == null ? '–' : inr(o.fill * 100, 0) + '%'}</td><td class="n">${o.lead == null ? '–' : inr(o.lead, 0)}</td><td class="n">${o.overdue ? `<b class="overdue">${o.overdue}</b>` : '0'}</td>
+        <td class="n">${o.price == null ? '–' : inr(o.price, 2)}</td><td class="n">${o.delta == null ? '–' : inr(o.delta, 2)}</td><td class="n">${o.eprC ? pct(o.eprT, o.eprC) + '%' : '–'}</td></tr>`).join('')}</tbody></table></div>
+      <p class="muted small">Delivered vs PO qty covers delivered POs only. Price and saving are weighted by PO quantity.</p>`;
+  }
+
   function exportCsv() {
     const cols = [['Entry ID', 'id'], ['PO Number', 'po'], ['Re-refiner', 'supplier'], ['Plant', 'plant'], ['Grade', 'grade'], ['PO Date', (r) => (r.poDate ? fdate(r.poDate) : r.poDateRaw)],
-      ['PO Qty (MT)', 'poQty'], ['Dispatched/Received (MT)', 'dispatched'], ['Delivered Date', (r) => (r.deliveredDate ? fdate(r.deliveredDate) : '')], ['Delivered?', (r) => (r.delivered ? 'Yes' : 'No')],
+      ['PO Qty (MT)', 'poQty'], ['Dispatched/Received (MT)', 'dispatched'], ['Received (MT)', 'received'], ['Balance (MT)', 'balance'], ['Delivered?', (r) => (r.delivered ? 'Yes' : 'No')],
+      ['Arrival / expected date', (r) => (r.delivered ? fdate(r.arrivalDate) : r.expectedDate ? fdate(r.expectedDate) + (r.expectedEst ? ' (est.)' : '') : '')], ['Past expected date', (r) => (r.overdue ? 'Yes' : '')],
       ['RRBO Price (Rs/kg)', 'price'], ['Base Oil Ref (Rs/kg)', 'refPrice'], ['Delta (Rs/kg)', 'delta'], ['EPR Committed (MT)', 'eprCommitted'], ['EPR Transferred (MT)', 'eprTransferred'],
-      ['Committed Saving (Rs lakh)', 'totalCommitted'], ['Realised Saving (Rs lakh)', 'totalRealised'], ['Pending (Rs lakh)', 'pendingSaving'], ['Status', 'stage'], ['Remarks', 'remark'], ['Data issues', (r) => r.flags.join('; ')]];
+      ['Committed Saving (Rs lakh)', 'totalCommitted'], ['Realised Saving (Rs lakh)', 'totalRealised'], ['Pending (Rs lakh)', 'pendingSaving'], ['Savings status', 'realisation'], ['Status', 'stage'], ['Remarks', 'remark'], ['Data issues', (r) => r.flags.join('; ')]];
     const q = (v) => { v = v == null ? '' : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
-    const lines = [cols.map((c) => q(c[0])).join(',')].concat(state.poRows.map((r) => cols.map(([, k]) => q(typeof k === 'function' ? k(r) : r[k])).join(',')));
-    const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const text = [cols.map((c) => q(c[0])).join(',')].concat(state.poRows.map((r) => cols.map(([, k]) => q(typeof k === 'function' ? k(r) : r[k])).join(','))).join('\r\n');
+    if (FRAMED) {
+      const btn = $('#csvBtn');
+      if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => { btn.textContent = 'Copied'; }, () => { btn.textContent = 'Copy blocked here'; });
+      return;
+    }
+    const blob = new Blob(['﻿' + text], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `RRBO_PO_tracker_${fdate(state.model.asOf)}.csv`; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
@@ -410,16 +581,22 @@
     if (!r) return;
     const d = $('#detail');
     const kv = (k, v) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`;
+    const tl = [
+      ['PO released', r.poDate ? fdate(r.poDate) : esc(r.poDateRaw) || '–', true],
+      ['Dispatched', r.dispatched ? `${mt(r.dispatched, 2)} of ${mt(r.poQty, 1)}` : 'not yet', !!r.dispatched || r.delivered],
+      ['Arrived at ' + esc(r.plant), r.delivered ? `${fdate(r.arrivalDate)}${r.leadDays != null ? ` (${r.leadDays} days after PO)` : ''}` : r.expectedDate ? `expected ${fdate(r.expectedDate)}${r.expectedEst ? ` (estimate: ${esc(r.expectedBasis)})` : ''}${r.overdue ? ' · <b class="overdue">past due</b>' : ''}` : 'not yet', r.delivered],
+      ['EPR credits transferred', `${mt(Math.min(r.eprTransferred, r.eprCommitted), 2)} of ${mt(r.eprCommitted, 2)}`, r.eprCommitted > 0 && r.eprPending <= 0.01],
+      ['Saving realised', `${lakh(r.totalRealised)} of ${lakh(r.totalCommitted)}`, r.realisation === 'Realised'],
+    ];
     d.innerHTML = `<header><h2>${esc(r.id)} · PO ${esc(r.po)}</h2><button aria-label="Close" id="dClose">×</button></header>
       <div class="body">
-        <p>${pill(STAGE_KIND[r.stage], r.stage)} &nbsp; ${r.cancelled ? '' : stepsHtml(r)}</p>
+        <p>${pill(STAGE_KIND[r.stage], r.stage)} ${pill(REAL_KIND[r.realisation], r.realisation)}</p>
+        ${r.cancelled ? '' : `<ol class="timeline">${tl.map(([k, v, done]) => `<li class="${done ? 'done' : ''}"><b>${k}</b><span>${v}</span></li>`).join('')}</ol>`}
         <dl class="kv">
           ${kv('Re-refiner', esc(r.supplier))}${kv('Destination plant', esc(r.plant))}${kv('RRBO grade', esc(r.grade) || '–')}${kv('Source', esc(r.source))}
-          ${kv('PO released', r.poDate ? fdate(r.poDate) : esc(r.poDateRaw) || '–')}${kv('PO quantity', mt(r.poQty))}
-          ${kv('Dispatched / received', r.dispatched == null ? '–' : mt(r.dispatched, 2))}${kv('Delivered date', fdate(r.deliveredDate))}
+          ${kv('PO quantity', mt(r.poQty))}${kv('Balance to come', mt(r.balance, 2))}
           ${kv('RRBO price', r.price == null ? '–' : '₹' + inr(r.price, 2) + '/kg')}${kv('Virgin base-oil reference', r.refPrice == null ? '–' : '₹' + inr(r.refPrice, 2) + '/kg')}
           ${kv('Saving vs virgin', r.delta == null ? '–' : '₹' + inr(r.delta, 2) + '/kg')}${kv('EPR rate', r.eprRate ? '₹' + inr(r.eprRate, 2) + '/kg' : '<span style="color:var(--critical)">not entered</span>')}
-          ${kv('EPR credits committed', mt(r.eprCommitted, 2))}${kv('EPR credits transferred', mt(r.eprTransferred, 2))}
           ${kv('Committed saving', `${lakh(r.totalCommitted)} <span class="muted small">(base ${lakh(r.baseCommitted)} + EPR ${lakh(r.eprSavCommitted)})</span>`)}
           ${kv('Realised saving', `${lakh(r.totalRealised)} <span class="muted small">(base ${lakh(r.baseRealised)} + EPR ${lakh(r.eprSavRealised)})</span>`)}
           ${kv('Pending realisation', lakh(r.pendingSaving))}${kv('Workbook row', 'RRBO Procurement, row ' + r.excelRow)}
@@ -432,74 +609,143 @@
   }
   $('#detail').addEventListener('click', (e) => { if (e.target.id === 'detail') e.target.close(); });
 
-  // ---------- plant stock ----------
-  function renderStock() {
-    const m = state.model, plants = m.stock.plants, usage = m.stock.usage;
-    const plantNames = plants.map((p) => p.plant);
-    const months = [...new Set(usage.map((u) => u.month).concat(m.procurement.filter((r) => r.delivered && r.deliveredDate).map((r) => Date.UTC(r.deliveredDate.getUTCFullYear(), r.deliveredDate.getUTCMonth(), 1))))].sort();
-    const plantColors = ['--series-1', '--series-3', '--series-2'];
-    const useSeries = plantNames.slice(0, 3).map((p, i) => ({ label: p, color: plantColors[i], data: months.map((mo) => sum(usage.filter((u) => u.plant === p && u.month === mo), (u) => u.mt)) }));
-    const recvSeries = [
-      { label: 'Received', color: '--series-1', data: months.map((mo) => sum(m.procurement.filter((r) => r.delivered && r.deliveredDate && Date.UTC(r.deliveredDate.getUTCFullYear(), r.deliveredDate.getUTCMonth(), 1) === mo), (r) => r.dispatched || r.poQty)) },
-      { label: 'Used in blending', color: '--series-3', data: months.map((mo) => sum(usage.filter((u) => u.month === mo), (u) => u.mt)) },
-    ];
-    const byProduct = new Map();
-    usage.forEach((u) => { const k = u.product + '|' + u.plant; const o = byProduct.get(k) || { product: u.product, plant: u.plant, mt: 0, n: 0, last: null }; o.mt += u.mt; o.n++; if (!o.last || u.date > o.last) o.last = u.date; byProduct.set(k, o); });
-    const prods = [...byProduct.values()].sort((a, b) => b.mt - a.mt);
-    const tot = (k) => sum(plants, (p) => p[k]);
-
-    app.innerHTML = `
-      <h2 class="section-title">Storage position <small>as of ${fdate(m.asOf)}</small></h2>
-      <div class="grid g-2 section">${plants.map((p) => `<div class="card plant">
-        <div class="row-head"><h3 style="font-size:16px">${esc(p.plant)}</h3>${plantStatus(p)}</div>
-        <dl class="kv">
-          <div><dt>Tank capacity</dt><dd>${mt(p.capacity, 0)}</dd></div><div><dt>Received to date</dt><dd>${mt(p.received)}</dd></div>
-          <div><dt>Used to date</dt><dd>${mt(p.used)}</dd></div><div><dt>In pipeline</dt><dd>${mt(p.pipeline, 0)}</dd></div>
-        </dl>${capMeter(p)}</div>`).join('')}</div>
-
-      <div class="grid g-kpi section">
-        ${kpi('Total stock in tanks', mt(tot('stock')), `${pct(tot('stock'), tot('capacity'))}% of ${mt(tot('capacity'), 0)} capacity`, pct(tot('stock'), tot('capacity')))}
-        ${kpi('Received to date', mt(tot('received')), 'delivered POs (Delivered = Yes)')}
-        ${kpi('Used in blending', mt(tot('used')), `${usage.length} blend entries logged`)}
-        ${kpi('Pipeline (all plants)', mt(tot('pipeline'), 0), 'ordered, not delivered')}
-      </div>
-
+  // ---------- 3. Plant capacity & arrivals ----------
+  function renderPlant() {
+    const m = state.model, plants = m.stock.plants.filter(inPlant);
+    const sections = plants.map((p) => {
+      const pr = projection(p), rr = runRate(p.plant);
+      const open = openPOs(m.procurement.filter((r) => r.plant === p.plant)).sort((a, b) => (a.expectedDate ? +a.expectedDate : Infinity) - (b.expectedDate ? +b.expectedDate : Infinity));
+      let running = p.stock;
+      const id = 'chProj' + p.plant.replace(/\W/g, '');
+      return `
+      <h2 class="section-title">${esc(p.plant)} <small>tank capacity ${mt(p.capacity, 0)}</small> ${plantStatus(p)}</h2>
       <div class="grid g-2 section">
-        ${chartCard('chRecv', 'RRBO received vs used, by month', 'MT received at plants (by arrival date) and MT consumed in blends', months.map(fmonth), recvSeries, {})}
-        ${chartCard('chUse', 'RRBO consumption by plant, by month', 'MT used in blending', months.map(fmonth), useSeries, { stacked: true })}
+        <div class="card plant">
+          <dl class="kv">
+            <div><dt>Stock in tank now</dt><dd>${mt(p.stock)}</dd></div><div><dt>Free space now</dt><dd>${mt(Math.max(0, p.capacity - p.stock))}</dd></div>
+            <div><dt>Received to date</dt><dd>${mt(p.received)}</dd></div><div><dt>Used to date</dt><dd>${mt(p.used)}</dd></div>
+            <div><dt>Open POs to arrive</dt><dd>${mt(sum(open, (r) => r.balance), 0)} <span class="muted small">(${open.length} PO${open.length === 1 ? '' : 's'})</span></dd></div>
+            <div><dt>Usage run-rate</dt><dd>${mt(rr.perMonth, 1)} / month <span class="muted small">(${rr.months.length ? 'avg of ' + rr.months.slice().reverse().map(fmonth).join(', ') : 'no blends logged'})</span></dd></div>
+          </dl>${capMeter(p)}
+        </div>
+        ${chartCard(id, 'Projected stock, next 8 weeks', `Stock at the end of each week if open POs arrive on their expected dates and use continues at ${mt(rr.perMonth, 1)} a month. POs already past their expected date are counted in the first week.`, pr.weeks.map((w) => 'w/c ' + fshort(w.from)), [
+          { label: 'Projected stock', color: '--series-1', data: pr.weeks.map((w) => w.end) },
+          { label: 'Tank capacity', color: '--critical', data: pr.weeks.map(() => p.capacity), line: true, dash: true },
+        ], {})}
       </div>
+      <h3 class="sub-title">Expected arrivals at ${esc(p.plant)}</h3>
+      <div class="table-wrap section"><table><thead><tr><th>Expected arrival</th><th>PO</th><th>Re-refiner</th><th>Status</th><th class="n">Balance to arrive (MT)</th><th class="n">Stock after arrival (MT)</th><th>Fits in tank?</th></tr></thead>
+        <tbody>${open.map((r) => { running += r.balance; const fits = running <= p.capacity; return `<tr class="clickable" data-id="${esc(r.id)}" tabindex="0"><td>${expCell(r)}</td><td><b>${esc(r.id)}</b><div class="muted small">${esc(r.po)}</div></td><td>${esc(r.supplier)}</td><td>${pill(STAGE_KIND[r.stage], r.stage)}</td><td class="n">${inr(r.balance, 1)}</td><td class="n">${inr(running, 1)}</td><td>${fits ? pill('good', 'Yes') : pill('critical', `${inr(running - p.capacity, 0)} MT over`)}</td></tr>`; }).join('') || '<tr><td colspan="7" class="muted">No open POs for this plant.</td></tr>'}</tbody></table></div>
+      <p class="muted small">"Stock after arrival" adds each delivery to today's stock in date order, before any use. That is the worst case if blending slows down.</p>`;
+    }).join('');
 
-      <h2 class="section-title">Consumption by product <small>from the blend log</small></h2>
-      <div class="table-wrap section"><table><thead><tr><th>Product blended</th><th>Plant</th><th class="n">Blend entries</th><th class="n">RRBO used (MT)</th><th class="n">Share</th><th>Last blend</th></tr></thead>
-        <tbody>${prods.map((o) => `<tr><td>${esc(o.product)}</td><td>${esc(o.plant)}</td><td class="n">${o.n}</td><td class="n">${inr(o.mt, 2)}</td><td class="n">${pct(o.mt, sum(usage, (u) => u.mt))}%</td><td>${fdate(o.last)}</td></tr>`).join('')}</tbody>
-        <tfoot><tr><td colspan="2">Total</td><td class="n">${usage.length}</td><td class="n">${inr(sum(usage, (u) => u.mt), 2)}</td><td class="n">100%</td><td></td></tr></tfoot></table></div>`;
-    barChart($('#chRecv'), months.map(fmonth), recvSeries, {});
-    barChart($('#chUse'), months.map(fmonth), useSeries, { stacked: true });
+    const months = [...new Set(m.stock.usage.filter(inPlant).map((u) => u.month).concat(m.procurement.filter((r) => r.delivered && r.arrivalDate && inPlant(r)).map((r) => monthOf(r.arrivalDate))))].sort((a, b) => a - b);
+    const recvSeries = [
+      { label: 'Arrived', color: '--series-1', data: months.map((mo) => sum(m.procurement.filter((r) => r.delivered && r.arrivalDate && inPlant(r) && monthOf(r.arrivalDate) === mo), (r) => r.received)) },
+      { label: 'Used in blending', color: '--series-3', data: months.map((mo) => sum(m.stock.usage.filter((u) => inPlant(u) && u.month === mo), (u) => u.mt)) },
+    ];
+    root.innerHTML = `${sections || '<p class="muted">No plant stock data in the workbook.</p>'}
+      <div class="grid g-2 section">${chartCard('chRecv', 'RRBO arrived vs used, by month', 'MT arrived at plants (by arrival date) and MT used in blends', months.map(fmonth), recvSeries, {})}</div>`;
+    bindPoRows();
   }
 
-  // ---------- collections & leads ----------
+  // ---------- 4. Consumption ----------
+  function renderConsumption() {
+    const m = state.model, sm = selMonth();
+    const usage = m.stock.usage.filter(inPlant);
+    const plan = m.plan.filter(inPlant);
+    const hasPlan = plan.length > 0;
+    const inSel = usage.filter((u) => inMonth(u.month));
+    const pm = sm ? addMonths(sm, -1) : null;
+    const prevUse = pm ? sum(usage.filter((u) => u.month === pm), (u) => u.mt) : null;
+    const plantNames = [...new Set(m.stock.plants.map((p) => p.plant).concat(usage.map((u) => u.plant)))].filter((p) => !state.filters.plant || p === state.filters.plant);
+    const rr = runRate(state.filters.plant);
+    const lastBlend = usage.reduce((a, u) => (!a || u.date > a ? u.date : a), null);
+    const firstBlend = usage.reduce((a, u) => (!a || u.date < a ? u.date : a), null);
+    const months = [...new Set(usage.map((u) => u.month).concat(plan.map((p) => p.month)).concat([monthOf(m.asOf)]))].sort((a, b) => a - b);
+    const colors = ['--series-1', '--series-3', '--series-2'];
+    const series = plantNames.slice(0, 3).map((p, i) => ({ label: p, color: colors[i], data: months.map((mo) => sum(usage.filter((u) => u.plant === p && u.month === mo), (u) => u.mt)) }));
+    if (hasPlan) series.push({ label: 'Plan', color: '--critical', line: true, dash: true, data: months.map((mo) => sum(plan.filter((p) => p.month === mo), (p) => p.mt)) });
+    else series.push({ label: 'Run-rate', color: '--text-secondary', line: true, dash: true, data: months.map(() => rr.perMonth) });
+    const planSel = sum(plan.filter((p) => inMonth(p.month)), (p) => p.mt);
+    const actualSel = sum(inSel, (u) => u.mt);
+    const pva = plantNames.map((p) => ({ p, a: sum(inSel.filter((u) => u.plant === p), (u) => u.mt), pl: sum(plan.filter((x) => x.plant === p && inMonth(x.month)), (x) => x.mt), rrp: runRate(p).perMonth }));
+    const byProduct = new Map();
+    const prodKey = (prod, plant) => prod + '|' + plant;
+    inSel.forEach((u) => { const k = prodKey(u.product, u.plant); const o = byProduct.get(k) || { product: u.product, plant: u.plant, mt: 0, n: 0, last: null, plan: 0 }; o.mt += u.mt; o.n++; if (!o.last || u.date > o.last) o.last = u.date; byProduct.set(k, o); });
+    plan.filter((x) => inMonth(x.month) && x.product).forEach((x) => { const k = prodKey(x.product, x.plant); const o = byProduct.get(k) || { product: x.product, plant: x.plant, mt: 0, n: 0, last: null, plan: 0 }; o.plan += x.mt; byProduct.set(k, o); });
+    const prods = [...byProduct.values()].sort((a, b) => b.mt - a.mt);
+    const log = inSel.slice().sort((a, b) => b.date - a.date);
+    const pmL = pm ? MONTHS[new Date(pm).getUTCMonth()] : '';
+
+    root.innerHTML = `
+      ${hasPlan ? '' : `<div class="card note-card section"><b>No consumption plan in the workbook yet.</b> This view shows actual use from the blend log, with a run-rate (average of the last 3 logged months) in place of a plan. To compare against a plan, add a table with the headings <code>Month | Plant | Product | Planned RRBO (MT)</code> to the workbook, one row per plant and month (Product is optional), and upload it.</div>`}
+      <div class="grid g-kpi section">
+        ${kpi('RRBO used in ' + monthLabel(), mt(actualSel, 1), `${inSel.length} blend entr${inSel.length === 1 ? 'y' : 'ies'}`, null, null, prevUse != null ? deltaBadge(actualSel, prevUse, pmL, plainMT) : '')}
+        ${hasPlan ? kpi('Plan for ' + monthLabel(), mt(planSel, 1), planSel ? `${pct(actualSel, planSel)}% done` : 'no plan rows for this selection', planSel ? pct(actualSel, planSel) : null) : kpi('Run-rate', mt(rr.perMonth, 1) + '<span class="unit"> /month</span>', rr.months.length ? 'average of ' + rr.months.slice().reverse().map(fmonth).join(', ') : 'no blends logged')}
+        ${kpi('Last blend logged', lastBlend ? fdate(lastBlend) : '–', lastBlend ? `${daysBetween(lastBlend, m.asOf)} days before the as-of date` : '')}
+        ${kpi('Used to date', mt(sum(usage, (u) => u.mt), 1), `${usage.length} entries since ${fdate(firstBlend)}`)}
+      </div>
+      <div class="grid g-2 section">
+        ${chartCard('chCons', 'RRBO consumption by month', `MT used in blending, by plant${hasPlan ? ', against plan' : ', with the current run-rate for reference'}`, months.map(fmonth), series, { stacked: true })}
+        <div class="card"><h3>${hasPlan ? 'Plan vs actual' : 'Actual vs run-rate'} by plant</h3><p class="hint">${esc(monthLabel())}</p>
+          <div class="table-wrap"><table><thead><tr><th>Plant</th>${hasPlan ? '<th class="n">Plan (MT)</th>' : ''}<th class="n">Actual (MT)</th><th class="n">${hasPlan ? 'Done' : 'Run-rate (MT/month)'}</th></tr></thead>
+          <tbody>${pva.map((o) => `<tr><td>${esc(o.p)}</td>${hasPlan ? `<td class="n">${inr(o.pl, 1)}</td>` : ''}<td class="n">${inr(o.a, 1)}</td><td class="n">${hasPlan ? (o.pl ? pct(o.a, o.pl) + '%' : '–') : inr(o.rrp, 1)}</td></tr>`).join('')}</tbody>
+          <tfoot><tr><td>Total</td>${hasPlan ? `<td class="n">${inr(planSel, 1)}</td>` : ''}<td class="n">${inr(sum(pva, (o) => o.a), 1)}</td><td class="n">${hasPlan ? (planSel ? pct(actualSel, planSel) + '%' : '–') : inr(sum(pva, (o) => o.rrp), 1)}</td></tr></tfoot></table></div>
+        </div>
+      </div>
+      <h2 class="section-title">By product <small>${esc(monthLabel())}</small></h2>
+      <div class="table-wrap section"><table><thead><tr><th>Product blended</th><th>Plant</th>${hasPlan ? '<th class="n">Plan (MT)</th>' : ''}<th class="n">Blend entries</th><th class="n">RRBO used (MT)</th><th class="n">Share</th><th>Last blend</th></tr></thead>
+        <tbody>${prods.map((o) => `<tr><td>${esc(o.product)}</td><td>${esc(o.plant)}</td>${hasPlan ? `<td class="n">${o.plan ? inr(o.plan, 1) : '–'}</td>` : ''}<td class="n">${o.n}</td><td class="n">${inr(o.mt, 2)}</td><td class="n">${pct(o.mt, actualSel)}%</td><td>${fdate(o.last)}</td></tr>`).join('') || `<tr><td colspan="7" class="muted">No blends logged for ${esc(monthLabel())}.</td></tr>`}</tbody>
+        <tfoot><tr><td colspan="${hasPlan ? 3 : 2}">Total</td><td class="n">${inSel.length}</td><td class="n">${inr(actualSel, 2)}</td><td class="n">${actualSel ? '100%' : ''}</td><td></td></tr></tfoot></table></div>
+      <h2 class="section-title">Blend log <small>${esc(monthLabel())} · newest first</small></h2>
+      <div class="table-wrap section"><table><thead><tr><th>Usage ID</th><th>Date</th><th>Plant</th><th>Product</th><th>Batch / reference</th><th class="n">RRBO used (MT)</th></tr></thead>
+        <tbody>${log.map((u) => `<tr><td>${esc(u.id)}</td><td class="nowrap">${fdate(u.date)}</td><td>${esc(u.plant)}</td><td>${esc(u.product)}</td><td class="small">${esc(u.batch)}</td><td class="n">${inr(u.mt, 3)}</td></tr>`).join('') || `<tr><td colspan="6" class="muted">No blends logged for ${esc(monthLabel())}.</td></tr>`}</tbody></table></div>`;
+  }
+
+  // ---------- 5. Collection ----------
+  /** "LiuGong India — Telangana | Mixed used oil" → "LiuGong India" */
+  const sourceName = (s) => String(s || '').split(/\s[—–-]\s|\|/)[0].replace(/\(.*?\)/g, '').trim() || 'Not recorded';
   function renderCollection() {
-    const m = state.model, c = m.collections, leads = m.leads;
+    const m = state.model, all = m.collections, c = all.filter((x) => inMonth(x.month)), leads = m.leads;
     const priced = c.filter((x) => x.totalCost && x.litres);
     const litres = sum(priced, (x) => x.litres);
     const avgPerL = litres ? sum(priced, (x) => x.totalCost) / litres : null;
+    const barrels = c.filter((x) => x.barrels != null);
     const LEAD_ORDER = ['New Lead', 'Details Received', 'Refiner Mapped', 'Quote Awaited', 'Quote Received', 'Under Negotiation', 'Price Finalised', 'Pickup Scheduled', 'Collected', 'On Hold', 'Lost'];
     const statusCounts = new Map(); leads.forEach((l) => statusCounts.set(l.status, (statusCounts.get(l.status) || 0) + 1));
     const statuses = [...statusCounts.keys()].sort((a, b) => (LEAD_ORDER.indexOf(a) + 1 || 99) - (LEAD_ORDER.indexOf(b) + 1 || 99));
     const maxS = Math.max(1, ...statusCounts.values());
     const open = leads.filter((l) => !/collected|lost/i.test(l.status));
+    const bySrc = new Map();
+    c.forEach((x) => { const k = sourceName(x.source); const o = bySrc.get(k) || { name: k, mt: 0, n: 0, states: new Set() }; o.mt += x.usedOilMT; o.n++; if (x.state) o.states.add(x.state); bySrc.set(k, o); });
+    const srcs = [...bySrc.values()].sort((a, b) => b.mt - a.mt);
+    const maxSrc = Math.max(0.001, ...srcs.map((o) => o.mt));
+    const months = [...new Set(all.map((x) => x.month).filter(Boolean))].sort((a, b) => a - b);
 
-    app.innerHTML = `
+    root.innerHTML = `
       <div class="grid g-kpi section">
-        ${kpi('Used oil collected', mt(sum(c, (x) => x.usedOilMT), 1), `${c.length} pickups · ${inr(sum(c, (x) => x.barrels), 0)} barrels`)}
-        ${kpi('RRBO expected from collections', mt(sum(c, (x) => x.rrboExpected), 1), 'at the assumed recovery rate, not yet on a PO')}
+        ${kpi('Used oil collected', mt(sum(c, (x) => x.usedOilMT), 1), `${c.length} pickup${c.length === 1 ? '' : 's'} · ${esc(monthLabel())}`)}
+        ${kpi('Barrels', barrels.length ? inr(sum(barrels, (x) => x.barrels), 0) : '–', barrels.length ? `recorded on ${barrels.length} of ${c.length} pickups` : 'not filled in the workbook yet')}
         ${kpi('EPR credits expected', mt(sum(c, (x) => x.eprExpected), 1), `${mt(sum(c, (x) => x.eprTransferred), 1)} transferred so far`)}
-        ${kpi('All-in acquisition cost', avgPerL == null ? '–' : '₹' + inr(avgPerL, 1) + '<span class="unit"> /L</span>', `weighted over ${priced.length} priced pickups, excl. GST`)}
-        ${kpi('Open leads', String(open.length), `of ${leads.length} leads · ${statusCounts.get('Collected') || 0} collected`)}
+        ${kpi('RRBO expected', mt(sum(c, (x) => x.rrboExpected), 1), 'from these collections, not yet on a PO')}
+        ${kpi('All-in cost', avgPerL == null ? '–' : '₹' + inr(avgPerL, 1) + '<span class="unit"> /L</span>', priced.length ? `weighted over ${priced.length} priced pickup${priced.length === 1 ? '' : 's'}, excl. GST` : 'no priced pickups in this selection')}
+      </div>
+      <div class="grid g-2 section">
+        <div class="card"><h3>Where it came from</h3><p class="hint">Used oil collected by source (MT), ${esc(monthLabel())}</p>
+          ${srcs.length ? `<div class="barlist">${srcs.map((o) => `<div class="row"><span class="name" title="${esc(o.name)}">${esc(o.name)}<span class="muted small"> · ${o.n} pickup${o.n === 1 ? '' : 's'}${o.states.size ? ', ' + esc([...o.states].join(', ')) : ''}</span></span><span class="track"><span class="fill" style="display:block;width:${(o.mt / maxSrc) * 100}%"></span></span><span class="num">${inr(o.mt, 1)}</span></div>`).join('')}</div>` : '<p class="muted">No collections in this selection.</p>'}
+        </div>
+        ${chartCard('chColl', 'Collections by month', 'Used oil collected (MT), by collection month', months.map(fmonth), [{ label: 'Used oil collected', color: '--series-1', data: months.map((mo) => sum(all.filter((x) => x.month === mo), (x) => x.usedOilMT)) }], {})}
       </div>
 
+      <h2 class="section-title">Pickups <small>${esc(monthLabel())} · where, from whom, how much</small></h2>
+      <div class="table-wrap section"><table><thead><tr><th>ID</th><th>Date</th><th>From (source)</th><th>State</th><th>Re-refiner</th><th class="n">Barrels</th><th class="n">Used oil (MT)</th><th class="n">EPR exp. (MT)</th><th class="n">All-in ₹/L</th><th>Status</th><th>Next action</th></tr></thead>
+      <tbody>${c.map((x) => `<tr><td class="nowrap">${esc(x.id)}</td><td class="nowrap">${x.date ? fdate(x.date) : `<span class="muted">${x.month ? fmonth(x.month) : '–'}</span>`}</td><td>${esc(x.source)}</td><td>${esc(x.state) || '–'}</td><td>${esc(x.refiner)}</td><td class="n">${x.barrels == null ? '–' : inr(x.barrels, 0)}</td><td class="n">${inr(x.usedOilMT, 2)}</td><td class="n">${inr(x.eprExpected, 2)}</td><td class="n">${x.allInPerL ? inr(x.allInPerL, 1) : '–'}</td><td>${pill(/pending|production/i.test(x.stage) ? 'warning' : /complete|closed|delivered/i.test(x.stage) ? 'good' : 'neutral', x.stage || '–')}</td><td class="wrap-cell small">${esc(x.nextAction)}</td></tr>`).join('') || `<tr><td colspan="11" class="muted">No collections in ${esc(monthLabel())}.</td></tr>`}</tbody>
+      <tfoot><tr><td colspan="5">Total</td><td class="n">${barrels.length ? inr(sum(barrels, (x) => x.barrels), 0) : '–'}</td><td class="n">${inr(sum(c, (x) => x.usedOilMT), 2)}</td><td class="n">${inr(sum(c, (x) => x.eprExpected), 2)}</td><td class="n">${avgPerL ? inr(avgPerL, 1) : '–'}</td><td colspan="2"></td></tr></tfoot></table></div>
+      <p class="muted small">Date is the actual collection date, or the collection month in grey where no date is entered.</p>
+
       <div class="grid g-2 section">
-        <div class="card"><h3>Lead pipeline</h3><p class="hint">Leads by current status</p>
+        <div class="card"><h3>Lead pipeline</h3><p class="hint">All leads by current status</p>
           <div class="barlist">${statuses.map((s) => `<div class="row"><span class="name">${esc(s)}</span><span class="track"><span class="fill" style="display:block;width:${(statusCounts.get(s) / maxS) * 100}%;background:var(${/collected/i.test(s) ? '--series-1' : /lost|hold/i.test(s) ? '--text-secondary' : '--series-2'})"></span></span><span class="num">${statusCounts.get(s)}</span></div>`).join('')}</div>
         </div>
         <div class="card"><h3>Open leads</h3><p class="hint">Not yet collected</p>
@@ -507,48 +753,133 @@
           ${open.map((l) => `<tr><td class="nowrap">${esc(l.id)}</td><td>${esc(l.customer)}<div class="muted small">${esc(l.segment)}</div></td><td>${esc([l.city, l.state].filter(Boolean).join(', '))}</td><td>${esc(l.quantity)}</td><td>${esc(l.refiner)}<div class="muted small">${esc(l.quote)}</div></td><td>${pill(/negotiation|quote/i.test(l.status) ? 'warning' : 'neutral', l.status)}</td></tr>`).join('')}
           </tbody></table></div>` : '<p class="muted">No open leads.</p>'}
         </div>
-      </div>
-
-      <h2 class="section-title">Collection journal <small>used oil picked up and the RRBO / EPR expected from it</small></h2>
-      <div class="table-wrap section"><table><thead><tr><th>ID</th><th>Month</th><th>Re-refiner</th><th>Source</th><th class="n">Used oil (MT)</th><th class="n">RRBO exp. (MT)</th><th class="n">EPR exp. (MT)</th><th class="n">All-in ₹/L</th><th>Stage</th><th>Next action</th></tr></thead>
-      <tbody>${c.map((x) => `<tr><td class="nowrap">${esc(x.id)}</td><td class="nowrap">${x.month ? fmonth(x.month) : '–'}</td><td>${esc(x.refiner)}</td><td>${esc(x.source)}</td><td class="n">${inr(x.usedOilMT, 2)}</td><td class="n">${inr(x.rrboExpected, 2)}</td><td class="n">${inr(x.eprExpected, 2)}</td><td class="n">${x.allInPerL ? inr(x.allInPerL, 1) : '–'}</td><td>${pill(/pending|production/i.test(x.stage) ? 'warning' : /complete|closed|delivered/i.test(x.stage) ? 'good' : 'neutral', x.stage || '–')}</td><td class="wrap-cell small">${esc(x.nextAction)}</td></tr>`).join('')}</tbody>
-      <tfoot><tr><td colspan="4">Total</td><td class="n">${inr(sum(c, (x) => x.usedOilMT), 2)}</td><td class="n">${inr(sum(c, (x) => x.rrboExpected), 2)}</td><td class="n">${inr(sum(c, (x) => x.eprExpected), 2)}</td><td class="n">${avgPerL ? inr(avgPerL, 1) : '–'}</td><td colspan="2"></td></tr></tfoot></table></div>`;
+      </div>`;
   }
 
-  // ---------- data checks ----------
+  // ---------- 6. OEM liability ----------
+  const oemKey = (s) => String(s || '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9 ]+/g, ' ').replace(/\b(india|ltd|limited|pvt|private|motors?|auto|the|and|co)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  function matchOem(oem, source) {
+    const k = oemKey(oem), s = ' ' + oemKey(source) + ' ';
+    if (!k) return false;
+    return s.includes(' ' + k + ' ') || k.split(' ').filter((w) => w.length > 3).some((w) => s.includes(' ' + w + ' '));
+  }
+  function renderOem() {
+    const m = state.model, L = m.oemLiability;
+    if (!L) {
+      root.innerHTML = `<div class="card note-card section"><h3>No OEM liability figures in the workbook yet</h3>
+        <p>To track EPR liability by OEM, add a table to the workbook with the headings <code>OEM | Liability (MT)</code> (and optionally <code>Period</code>), one row per OEM, then upload it. The tracker then matches used-oil collections to each OEM by name and shows how much of each liability is covered.</p></div>`;
+      return;
+    }
+    const rows = L.rows.map((r) => {
+      const coll = r.other ? [] : m.collections.filter((c) => matchOem(r.oem, c.source));
+      return { ...r, coll, collected: sum(coll, (c) => c.usedOilMT), eprC: sum(coll, (c) => c.eprCommitted), eprT: sum(coll, (c) => c.eprTransferred) };
+    });
+    const total = L.total || sum(rows, (r) => r.liability);
+    const oemLinked = L.oemLinked || sum(rows, (r) => r.liability);
+    const matchedIds = new Set(rows.flatMap((r) => r.coll.map((c) => c.id)));
+    const unmatched = m.collections.filter((c) => !matchedIds.has(c.id));
+    const fromPOs = sum(m.procurement.filter((r) => !r.cancelled), (r) => r.eprCommitted);
+    const fromColl = sum(m.collections, (c) => c.eprCommitted);
+    const status = (r) => (r.other ? pill('neutral', 'Not itemised') : r.collected > 0 ? pill('info', 'Collecting') : pill('neutral', 'No collections recorded'));
+    const maxL = Math.max(...rows.map((r) => r.liability), 1);
+
+    root.innerHTML = `
+      <div class="card note-card section small">Liability figures: <b>${esc(L.source)}</b>${L.periodLabel ? ' · ' + esc(L.periodLabel) : ''}. Collected volumes and EPR credits come from the workbook's collection journal, matched to each OEM by name.${L.seed ? ' To use newer numbers, add an <code>OEM | Liability (MT)</code> table to the workbook and upload it; it replaces these.' : ''}</div>
+      <div class="grid g-kpi section">
+        ${kpi('Total EPR liability', mt(total, 0), esc(L.periodLabel || 'all OEMs'))}
+        ${kpi('Linked to OEMs', mt(oemLinked, 0), `${pct(oemLinked, total)}% of total liability`)}
+        ${kpi('Used oil collected from these OEMs', mt(sum(rows, (r) => r.collected), 1), `${matchedIds.size} pickup${matchedIds.size === 1 ? '' : 's'} matched`)}
+        ${kpi('EPR credits secured (all sources)', mt(fromPOs + fromColl, 0), `${inr((fromPOs + fromColl) / total * 100, 1)}% of total liability · POs ${mt(fromPOs, 0)} + collections ${mt(fromColl, 0)}`, (fromPOs + fromColl) / total * 100)}
+      </div>
+      <h2 class="section-title">Liability by OEM <small>largest first</small></h2>
+      <div class="table-wrap section"><table><thead><tr><th>OEM</th><th class="n">Liability (MT)</th><th class="no-mobile"></th><th class="n">Share</th><th class="n">Used oil collected (MT)</th><th class="n">EPR committed (MT)</th><th class="n">EPR transferred (MT)</th><th class="n">Coverage</th><th>Status</th></tr></thead>
+        <tbody>${rows.map((r) => `<tr><td>${esc(r.oem)}${r.coll.length ? `<div class="muted small">${r.coll.map((c) => esc(c.id)).join(', ')}</div>` : ''}</td><td class="n">${inr(r.liability, 1)}</td>
+          <td class="no-mobile" style="min-width:140px"><span class="hbar"><span style="width:${(r.liability / maxL) * 100}%"></span></span></td><td class="n">${pct(r.liability, total)}%</td>
+          <td class="n">${r.other ? '–' : inr(r.collected, 2)}</td><td class="n">${r.other ? '–' : inr(r.eprC, 2)}</td><td class="n">${r.other ? '–' : inr(r.eprT, 2)}</td><td class="n">${r.other ? '–' : inr(r.eprC / r.liability * 100, 2) + '%'}</td><td>${status(r)}</td></tr>`).join('')}</tbody>
+        <tfoot><tr><td>Total</td><td class="n">${inr(sum(rows, (r) => r.liability), 1)}</td><td class="no-mobile"></td><td></td><td class="n">${inr(sum(rows, (r) => r.collected), 2)}</td><td class="n">${inr(sum(rows, (r) => r.eprC), 2)}</td><td class="n">${inr(sum(rows, (r) => r.eprT), 2)}</td><td></td><td></td></tr></tfoot></table></div>
+      <p class="muted small">Coverage = EPR credits committed from that OEM's collections ÷ its liability. Credits bought through RRBO POs are not tied to one OEM, so they count only in the total above.</p>
+      ${unmatched.length ? `<h2 class="section-title">Collections not matched to an OEM <small>workshops, dealers and other sources</small></h2>
+      <div class="table-wrap section"><table><thead><tr><th>ID</th><th>Source</th><th>Re-refiner</th><th class="n">Used oil (MT)</th><th class="n">EPR committed (MT)</th></tr></thead>
+        <tbody>${unmatched.map((c) => `<tr><td>${esc(c.id)}</td><td>${esc(c.source)}</td><td>${esc(c.refiner)}</td><td class="n">${inr(c.usedOilMT, 2)}</td><td class="n">${inr(c.eprCommitted, 2)}</td></tr>`).join('')}</tbody>
+        <tfoot><tr><td colspan="3">Total</td><td class="n">${inr(sum(unmatched, (c) => c.usedOilMT), 2)}</td><td class="n">${inr(sum(unmatched, (c) => c.eprCommitted), 2)}</td></tr></tfoot></table></div>` : ''}`;
+  }
+
+  // ---------- 7. Data checks ----------
   function renderChecks() {
     const m = state.model;
     const checks = m.checks.slice().sort((a, b) => (a.status === 'PASS') - (b.status === 'PASS'));
     const flagged = m.procurement.filter((r) => r.flags.length);
     const review = checks.filter((c) => c.status !== 'PASS').length;
-    app.innerHTML = `
+    const collIssues = [];
+    m.collections.forEach((c) => {
+      const gaps = [];
+      if (!c.date) gaps.push('Actual Collection Date');
+      if (c.barrels == null) gaps.push('No. of Barrels');
+      if (gaps.length) collIssues.push([c.id, c.source, gaps.join(', ') + ' blank']);
+    });
+    const lastBlend = m.stock.usage.reduce((a, u) => (!a || u.date > a ? u.date : a), null);
+    const behind = lastBlend ? daysBetween(lastBlend, m.asOf) : 0;
+    root.innerHTML = `
       <div class="grid g-kpi section">
         ${kpi('Workbook checks passing', `${checks.length - review} <span class="unit">/ ${checks.length}</span>`, review ? `${review} need review` : 'all clear', pct(checks.length - review, checks.length))}
         ${kpi('PO rows with data issues', String(flagged.length), 'found by this tracker')}
+        ${kpi('Collection rows with gaps', String(collIssues.length), 'date or barrels missing')}
+        ${kpi('Blend log runs to', lastBlend ? fdate(lastBlend) : '–', behind > 14 ? `<b class="overdue">${behind} days behind the as-of date</b>` : 'up to date')}
       </div>
       <h2 class="section-title">Workbook model checks <small>from the “Checks” sheet. All should read PASS.</small></h2>
       <div class="table-wrap section"><table><thead><tr><th>Status</th><th>Check</th><th class="n">Issues / delta</th><th>Where to fix</th><th>Rule</th></tr></thead>
       <tbody>${checks.map((c) => `<tr><td>${c.status === 'PASS' ? pill('good', 'Pass') : pill('serious', 'Review')}</td><td>${esc(c.check)}</td><td class="n">${c.count == null ? '–' : inr(c.count, c.count % 1 ? 2 : 0)}</td><td class="small">${esc(c.where)}</td><td class="small muted">${esc(c.rule)}</td></tr>`).join('')}</tbody></table></div>
       <h2 class="section-title">PO rows to correct <small>issues that affect the figures in this tracker</small></h2>
       <div class="table-wrap section"><table><thead><tr><th>Entry</th><th>PO no.</th><th>Re-refiner</th><th>Workbook row</th><th>Issue</th></tr></thead>
-      <tbody>${flagged.map((r) => `<tr class="clickable" data-id="${esc(r.id)}"><td>${esc(r.id)}</td><td>${esc(r.po)}</td><td>${esc(r.supplier)}</td><td>RRBO Procurement, row ${r.excelRow}</td><td>${r.flags.map(esc).join('<br>')}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No issues found.</td></tr>'}</tbody></table></div>`;
-    app.querySelectorAll('tr.clickable').forEach((tr) => tr.addEventListener('click', () => showPO(m.procurement.find((r) => r.id === tr.dataset.id))));
+      <tbody>${flagged.map((r) => `<tr class="clickable" data-id="${esc(r.id)}"><td>${esc(r.id)}</td><td>${esc(r.po)}</td><td>${esc(r.supplier)}</td><td>RRBO Procurement, row ${r.excelRow}</td><td>${r.flags.map(esc).join('<br>')}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No issues found.</td></tr>'}</tbody></table></div>
+      ${collIssues.length ? `<h2 class="section-title">Collection rows with gaps <small>Used oil Collection sheet</small></h2>
+      <div class="table-wrap section"><table><thead><tr><th>Collection ID</th><th>Source</th><th>Gap</th></tr></thead><tbody>${collIssues.map(([id, s, t]) => `<tr><td>${esc(id)}</td><td>${esc(s)}</td><td>${esc(t)}</td></tr>`).join('')}</tbody></table></div>` : ''}`;
+    bindPoRows();
   }
 
   // ---------- render ----------
+  const VIEWS = {
+    summary: ['Summary', renderSummary], sourcing: ['Sourcing (POs)', renderSourcing], plant: ['Plant Capacity', renderPlant],
+    consumption: ['Consumption', renderConsumption], collection: ['Collection', renderCollection], oem: ['OEM Liability', renderOem], checks: ['Data Checks', renderChecks],
+  };
   function render() {
     if (!state.model) return;
-    destroyCharts();
-    const usesFilters = state.tab === 'overview' || state.tab === 'pos';
-    $('#filters').classList.toggle('hidden', !usesFilters);
-    $('#filterNote').textContent = filtersActive() ? 'Filtered view: figures cover the selected POs only.' : '';
+    destroyCharts(); pendingCharts = []; root = app;
+    const t = state.tab;
+    $('#refinerFilter').hidden = !(t === 'summary' || t === 'sourcing');
+    $('#monthFilter').hidden = t === 'plant';
+    $('#plantFilter').hidden = t === 'collection';
+    $('#filters').classList.toggle('hidden', t === 'oem' || t === 'checks');
+    $('#filterNote').textContent = t === 'plant' ? `Position as of ${fdate(state.model.asOf)}.` : t === 'collection' ? 'Collections are not tied to a plant.' : '';
     try {
-      ({ overview: renderOverview, pos: renderPOs, stock: renderStock, collection: renderCollection, checks: renderChecks }[state.tab])();
+      VIEWS[t][1]();
+      drawCharts();
     } catch (err) {
       console.error(err);
       app.innerHTML = `<div class="error"><b>Something went wrong displaying this view.</b> ${esc(err.message)}</div>`;
     }
   }
+
+  /** Monthly management pack: every view for the current selection, one after another, then print. */
+  function printPack() {
+    if (!state.model) return;
+    destroyCharts(); pendingCharts = [];
+    app.innerHTML = '';
+    const saved = state.tab;
+    ['summary', 'sourcing', 'plant', 'consumption', 'collection', 'oem'].forEach((t, i) => {
+      const sec = document.createElement('section');
+      sec.className = 'pack-section' + (i ? ' page-break' : '');
+      sec.innerHTML = `<h2 class="pack-title">${esc(VIEWS[t][0])} · ${esc(t === 'plant' || t === 'oem' ? 'as of ' + fdate(state.model.asOf) : monthLabel())}${state.filters.plant && t !== 'oem' && t !== 'collection' ? ' · ' + esc(state.filters.plant) : ''}</h2><div></div>`;
+      app.appendChild(sec);
+      root = sec.lastElementChild; state.tab = t;
+      try { VIEWS[t][1](); } catch (err) { root.innerHTML = `<div class="error">${esc(err.message)}</div>`; }
+    });
+    root = app; state.tab = saved;
+    drawCharts();
+    charts.forEach((c) => { c.options.animation = false; c.update('none'); });
+    setTimeout(() => window.print(), 300);
+  }
+  window.addEventListener('afterprint', () => { if (app.querySelector('.pack-section')) render(); });
 
   init();
 })();

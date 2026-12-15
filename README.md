@@ -6,11 +6,25 @@ A web dashboard for senior management to follow progress on RRBO procurement, EP
 
 | Tab | For management |
 |---|---|
-| **Overview** | Net savings committed vs realised vs pending (₹ lakh), RRBO ordered / received / in pipeline, EPR credits transferred, average discount vs virgin base oil, an auto-generated **Needs attention** list, PO progress by stage, plant storage vs capacity, savings by month and by re-refiner |
-| **PO Tracker** | Every PO with a progress trail (PO released → dispatched → delivered → EPR transferred), age, quantities, savings and status; search, status filters, sorting, click-through details, CSV download |
-| **Plant Stock** | Tank capacity, current stock and stock after the pipeline arrives (per plant), received vs used by month, consumption by product |
-| **Collections & Leads** | Used oil collected, RRBO / EPR expected, all-in acquisition cost per litre, lead pipeline and open leads, collection journal |
-| **Data Checks** | The workbook's own model checks plus PO rows with data issues that affect the figures (with the workbook row to fix) |
+| **Summary** | Clickable tiles for the selected month (RRBO ordered, arrived, still to arrive, savings committed and realised, EPR transferred) with change vs the previous month, a **Needs attention** list, plant storage, a 6-month sourcing trend, collection snapshot, savings by re-refiner and EPR credits secured vs liability |
+| **Sourcing (POs)** | POs raised this month, earlier, or all; received / dispatched / not dispatched split; every PO with received, balance, arrival or expected date (past-due flagged), EPR and savings realisation (Realised / Partly realised / Not yet realised), progress trail and click-through timeline; CSV; re-refiner scorecard (fill rate, average days PO → arrival, price, saving) |
+| **Plant Capacity** | Per plant: stock now, free space, open POs, usage run-rate, an 8-week stock projection against tank capacity, expected arrivals with running stock and "fits in tank?", arrived vs used by month |
+| **Consumption** | RRBO used by month and plant against a plan (if the workbook has one) or the run-rate, plan vs actual by plant and product, blend log |
+| **Collection** | Used oil collected, barrels, EPR / RRBO expected, all-in cost per litre, where it came from (by source), pickups table, lead pipeline and open leads |
+| **OEM Liability** | EPR liability by OEM, used oil collected and EPR credits matched to each OEM by name, coverage, and collections not linked to an OEM |
+| **Data Checks** | The workbook's own model checks, PO rows with data issues (with the workbook row to fix), collection rows with gaps and how far behind the blend log is |
+
+One **Month** and **Plant** selector drives every view. **Monthly pack (PDF)** prints all six views for the selected month in one go (open the app in its own tab to use it).
+
+### Optional workbook tables
+
+The tracker reads these if they exist (any sheet, headings must match):
+
+- **Expected Delivery Date** column in RRBO Procurement. Without it, the expected date of an open PO is estimated as PO date + that re-refiner's average delivery days so far (all-PO average if it has no deliveries, else 30 days) and marked "estimate".
+- **Consumption plan**: `Month | Plant | Product | Planned RRBO (MT)` (Product optional). Without it, Consumption shows the run-rate (average of the last 3 logged months).
+- **OEM liability**: `OEM | Liability (MT) | Period` (Period optional). Without it, the OEM Liability tab explains how to add one.
+
+Commercial figures (prices, PO numbers, liability) are confidential: keep this repository private and do not commit OEM liability data.
 
 Filters (plant, re-refiner, entry month) apply to the Overview and PO Tracker. **Print / PDF** prints the current view in A4 landscape.
 

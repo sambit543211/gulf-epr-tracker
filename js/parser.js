@@ -50,7 +50,8 @@
         const cols = {};
         for (let c = startCol; c < row.length; c++) {
           if (row[c] == null || row[c] === '') break;
-          cols[norm(row[c])] = c;
+          const k = norm(row[c]);
+          if (!(opts.firstWins && k in cols)) cols[k] = c;
         }
         return { sheet: name, rows, headerRow: r, startCol, cols };
       }
@@ -121,7 +122,7 @@
       if (cancelled) stage = 'Cancelled';
       else if (delivered) stage = eprC - eprT > 0.01 ? 'Delivered – EPR pending' : 'Completed';
       else if (deliveredDate) stage = 'Arrived – confirm delivery';
-      else if (dispatched && dispatched > 0) stage = 'In transit';
+      else if (dispatched && dispatched > 0) stage = poQty && dispatched < poQty * 0.97 ? 'Partly dispatched' : 'In transit';
       else stage = 'Awaiting dispatch';
       const flags = [];
       if (!cancelled && deliveredDate && !delivered) flags.push('Arrival date entered but "Delivered?" is not Yes');
@@ -150,6 +151,7 @@
         pendingSaving: n0(get('Savings Pending Realisation (₹ lakh)')),
         remark, source: str(get('Source Type')) || 'Direct procurement',
         linkedCollection: str(get('Linked Collection ID')),
+        expectedDate: excelDate(get('Expected Delivery Date')),
         cancelled, stage, flags,
       };
     });
@@ -262,12 +264,83 @@
     })).filter((c) => c.status);
   }
 
+  /** Arrival dates per PO entry, from the arrivals table on Plant Stock (Delivered = Yes rows). */
+  function parseArrivals(wb) {
+    const t = findTable(wb, ['Entry ID', 'Arrival Date', 'Quantity Received (MT)'], { optional: true, firstWins: true });
+    const out = new Map();
+    if (!t) return out;
+    readRecords(t, 'Entry ID').forEach(({ get }) => {
+      const id = str(get('Entry ID')), d = excelDate(get('Arrival Date'));
+      if (id && d) out.set(id, { date: d, qty: num(get('Quantity Received (MT)')) });
+    });
+    return out;
+  }
+
+  /** Optional monthly consumption plan: Month | Plant | Product | Planned RRBO (MT). */
+  function parsePlan(wb) {
+    const t = findTable(wb, ['Month', 'Plant', 'Planned RRBO (MT)'], { optional: true, firstWins: true });
+    if (!t) return [];
+    const out = [];
+    readRecords(t, 'Month').forEach(({ get }) => {
+      const d = excelDate(get('Month')), q = num(get('Planned RRBO (MT)'));
+      if (!d || q == null) return;
+      out.push({ month: Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), plant: str(get('Plant')), product: str(get('Product')), mt: q });
+    });
+    return out;
+  }
+
+  /** Optional OEM EPR liability table: OEM | Liability (MT) [| Period]. */
+  function parseOemLiability(wb) {
+    const t = findTable(wb, ['OEM', 'Liability (MT)'], { optional: true, firstWins: true });
+    if (!t) return null;
+    const rows = readRecords(t, 'OEM').map(({ get }) => ({ oem: str(get('OEM')), liability: n0(get('Liability (MT)')), period: str(get('Period')) || str(get('FY')) }))
+      .filter((r) => r.oem && !/^total$/i.test(r.oem));
+    return rows.length ? { source: 'Workbook, sheet "' + t.sheet + '"', rows } : null;
+  }
+
+  const DAY = 86400000;
+  /** Received / balance quantities, lead times and expected delivery dates. */
+  function enrichProcurement(procurement, arrivals, asOf) {
+    procurement.forEach((r) => {
+      const a = arrivals.get(r.id);
+      r.arrivalDate = r.deliveredDate || (a && a.date) || null;
+      r.received = r.delivered ? (r.dispatched != null ? r.dispatched : r.poQty) : 0;
+      r.inTransit = !r.delivered && r.dispatched ? r.dispatched : 0;
+      r.balance = r.cancelled ? 0 : Math.max(0, r.poQty - r.received);
+      r.leadDays = r.arrivalDate && r.poDate ? Math.round((r.arrivalDate - r.poDate) / DAY) : null;
+      r.realisation = r.cancelled ? 'Cancelled' : r.totalCommitted > 0 && r.totalRealised >= r.totalCommitted - 0.01 ? 'Realised'
+        : r.totalRealised > 0.005 ? 'Partly realised' : 'Not yet realised';
+    });
+    const leads = procurement.filter((r) => r.leadDays != null && r.leadDays >= 0);
+    const avg = (arr) => (arr.length ? arr.reduce((t, r) => t + r.leadDays, 0) / arr.length : null);
+    const overall = avg(leads);
+    const bySupplier = new Map();
+    leads.forEach((r) => { const l = bySupplier.get(r.supplierKey) || []; l.push(r); bySupplier.set(r.supplierKey, l); });
+    procurement.forEach((r) => {
+      r.expectedEst = false;
+      if (r.delivered || r.cancelled) { r.expectedDate = r.arrivalDate || r.expectedDate || null; return; }
+      if (r.expectedDate) return;
+      if (!r.poDate) return;
+      const own = bySupplier.has(r.supplierKey) ? avg(bySupplier.get(r.supplierKey)) : null;
+      const days = Math.round(own != null ? own : overall != null ? overall : 30);
+      r.expectedDate = new Date(+r.poDate + days * DAY);
+      r.expectedEst = true;
+      r.expectedBasis = own != null ? `${days} days, this re-refiner's average so far` : overall != null ? `${days} days, average of all delivered POs` : `${days} days, default`;
+    });
+    procurement.forEach((r) => { r.overdue = !r.delivered && !r.cancelled && r.expectedDate && r.expectedDate < asOf; });
+    return { overallLead: overall };
+  }
+
   function parse(arrayBuffer, fileName) {
     const wb = XLSX.read(arrayBuffer, { type: 'array', cellDates: false, cellFormula: false, cellHTML: false, cellStyles: false });
     const procurement = parseProcurement(wb);
     if (!procurement.length) throw new Error('The procurement journal has no entries.');
     const asOf = excelDate(findLabelValue(wb, 'AS-OF DATE')) || excelDate(findLabelValue(wb, 'As-of date')) || new Date();
+    const lead = enrichProcurement(procurement, parseArrivals(wb), asOf);
     return {
+      overallLead: lead.overallLead,
+      plan: parsePlan(wb),
+      oemLiability: parseOemLiability(wb),
       fileName: fileName || 'workbook.xlsx',
       asOf,
       parsedAt: new Date(),
