@@ -325,19 +325,22 @@
   function parseOemLiability(wb) {
     const wide = findWideOemTable(wb);
     if (wide) {
-      const rows = [];
+      const rows = [], genuine = {}, coBranded = {};
       let blanks = 0;
       for (let r = wide.headerRow + 1; r < wide.rows.length; r++) {
         const row = wide.rows[r] || [];
         const oem = str(row[wide.c0]);
         if (!oem) { if (++blanks > 3) break; continue; }
         blanks = 0;
-        if (/^total$/i.test(oem)) continue;
+        const vals = () => { const o = {}; Object.entries(wide.fyCols).forEach(([fy, c]) => { const v = num(row[c]); if (v != null) o[fy] = v; }); return o; };
+        if (/^genuine\b.*total/i.test(oem)) { Object.assign(genuine, vals()); continue; }
+        if (/^co-?\s?branded\b.*total/i.test(oem)) { Object.assign(coBranded, vals()); continue; }
+        if (/total/i.test(oem)) continue;
         const byYear = {};
         Object.entries(wide.fyCols).forEach(([fy, c]) => { const v = num(row[c]); if (v != null) byYear[fy] = v; });
         rows.push({ oem, byYear, liability: Object.values(byYear).reduce((a, b) => a + b, 0), other: /other/i.test(oem) });
       }
-      if (rows.length) return { source: 'Workbook, sheet "' + wide.sheet + '"', rows, yearList: Object.keys(wide.fyCols) };
+      if (rows.length) return { source: 'Sheet "' + wide.sheet + '"', rows, yearList: Object.keys(wide.fyCols), genuine, coBranded };
     }
     const t = findTable(wb, ['OEM', 'Liability (MT)'], { optional: true, firstWins: true });
     if (!t) return null;
@@ -491,5 +494,11 @@
     };
   }
 
-  global.EPRParser = { parse, excelDate, refinerName, refinerKey, fyLabel, fyStart };
+  /** A workbook that holds only the OEM liability table (the separate OEM sheet). */
+  function parseOem(arrayBuffer) {
+    const wb = XLSX.read(arrayBuffer, { type: 'array', cellDates: false, cellFormula: false, cellHTML: false, cellStyles: false });
+    return parseOemLiability(wb);
+  }
+
+  global.EPRParser = { parse, parseOem, excelDate, refinerName, refinerKey, fyLabel, fyStart };
 })(window);

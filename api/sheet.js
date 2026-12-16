@@ -2,8 +2,10 @@
 // The sheet must be shared as "Anyone with the link can view".
 // SHEET_ID is set in the Vercel project's environment variables.
 module.exports = async (req, res) => {
-  const id = process.env.SHEET_ID;
-  if (!id) { res.status(500).json({ error: 'SHEET_ID is not set' }); return; }
+  // ?part=oem reads the separate OEM liability sheet (OEM_SHEET_ID).
+  const oem = req.query && req.query.part === 'oem';
+  const id = oem ? process.env.OEM_SHEET_ID : process.env.SHEET_ID;
+  if (!id) { res.status(oem ? 404 : 500).json({ error: (oem ? 'OEM_SHEET_ID' : 'SHEET_ID') + ' is not set' }); return; }
   try {
     const r = await fetch(`https://docs.google.com/spreadsheets/d/${encodeURIComponent(id)}/export?format=xlsx`, { redirect: 'follow' });
     const type = r.headers.get('content-type') || '';

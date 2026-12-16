@@ -63,6 +63,7 @@
 
   function load(buf, name, source) {
     const model = EPRParser.parse(buf, name);
+    if (!model.oemLiability && window.OEM_SHEET) model.oemLiability = window.OEM_SHEET;
     if (!model.oemLiability && window.OEM_LIABILITY_SEED) model.oemLiability = window.OEM_LIABILITY_SEED;
     const first = !state.model;
     state.model = model; state.source = source;
@@ -98,12 +99,20 @@
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
       const buf = await r.arrayBuffer();
       state.live = { at: new Date() };
+      await loadOemSheet();
       load(buf, 'Google Sheet', 'live');
     } catch (e) {
       console.warn('Live sheet not loaded', e);
       if (state.model) setInfo(manual ? 'Google Sheet not reachable, showing saved copy' : '');
       else useFallback();
     } finally { liveBusy = false; btn.classList.remove('spin'); }
+  }
+  /** Separate OEM liability sheet; kept as window.OEM_SHEET and used when the main sheet has no OEM table. */
+  async function loadOemSheet() {
+    try {
+      const r = await fetch(LIVE_URL + '?part=oem');
+      if (r.ok) window.OEM_SHEET = EPRParser.parseOem(await r.arrayBuffer());
+    } catch (e) { console.warn('OEM sheet not loaded', e); }
   }
   function useFallback() {
     try {
@@ -805,10 +814,15 @@
       const kind = STATUS_NOT.test(raw) ? (to <= asOf || when0 === 'current' ? 'awaited' : 'upcoming') : STATUS_FILED.test(raw) ? 'filed' : STATUS_WAIT.test(raw) ? 'awaited' : to <= asOf ? 'awaited' : 'upcoming';
       const when = asOf >= from && asOf < to ? 'current' : to <= asOf ? 'past' : 'future';
       const assumed = w.fulfilled == null && sd.fulfilled == null && !!sd.fulfilledAssumed && kind === 'filed' && liability != null;
+      const oemFromTable = withYear.length ? sum(withYear, (r) => r.byYear[fy]) : null;
+      const oemShare = w.oem != null ? w.oem : oemFromTable;
+      const total = w.liability != null ? w.liability : null;
+      const direct = w.direct != null && !w.directDerived ? w.direct : total != null && oemShare != null ? Math.max(0, total - oemShare) : null;
+      const gsplit = L.genuine && L.genuine[fy] != null ? L.genuine[fy] : null, csplit = L.coBranded && L.coBranded[fy] != null ? L.coBranded[fy] : null;
       return { fy, n: i + 1, liability, fulfilled: w.fulfilled != null ? w.fulfilled : sd.fulfilled != null ? sd.fulfilled : assumed ? liability : null, assumed,
-        genuine: sd.genuine != null ? sd.genuine : null, coBranded: sd.coBranded != null ? sd.coBranded : null,
+        genuine: gsplit != null ? gsplit : sd.genuine != null ? sd.genuine : null, coBranded: csplit != null ? csplit : sd.coBranded != null ? sd.coBranded : null,
         secured, transferred, kind, when, filedOn: w.filedOn || null, daysLeft: when === 'current' ? daysBetween(asOf, to) : null,
-        direct: w.direct != null ? w.direct : null, oem: w.oem != null ? w.oem : null, viaRrbo: w.viaRrbo != null ? w.viaRrbo : null, bought: w.bought != null ? w.bought : null,
+        direct, oem: oemShare, viaRrbo: w.viaRrbo != null ? w.viaRrbo : null, bought: w.bought != null ? w.bought : null,
         remarks: w.remarks || '', rate: w.rate != null ? w.rate : null, target: w.target != null ? w.target : null, collected: sum(cols, (c) => c.usedOilMT), rrboMT: sum(pos, (r) => r.received) };
     });
   }
@@ -1258,7 +1272,8 @@
     let H = state.oem.years || N; if (H > N) H = N;
     const inH = ys.slice(0, H);
     const allLiabKnown = inH.every((y) => y.liability != null);
-    const total = L ? (L.total || sum(L.rows, (r) => r.liability)) : null;
+    const yearTotal = ys.length && ys.every((y) => y.liability != null) ? sum(ys, (y) => y.liability) : null;
+    const total = yearTotal != null ? yearTotal : L ? (L.total || sum(L.rows, (r) => r.liability)) : null;
     const hLiab = allLiabKnown ? sum(inH, (y) => y.liability) : H === N && total ? total : null;
     const filedYs = inH.filter((y) => y.kind === 'filed'), openYs = inH.filter((y) => y.kind !== 'filed');
     const filedKnown = filedYs.every((y) => y.fulfilled != null);
@@ -1328,11 +1343,11 @@
       <div class="yr-grid section">${ys.map(yearCard).join('')}</div>
       ${missingYearSplit ? `<div class="card note-card section small"><b>Year-wise liability not loaded yet.</b> The figures here are the ${yrWord(N)} total. Add the liability for each year (one column per FY, or a <code>FY | Liability (MT) | Fulfilled (MT) | Status</code> table) and every number on this page slices by year.</div>` : ''}
 
-      ${rows.length ? `<h2 class="section-title">Liability by OEM <small>${split ? esc(hRange) : `${esc(L.periodLabel || yrWord(N) + ' total')}, not split by year`}</small></h2>
-      <div class="card section oem-list">${rows.map((r) => `<div class="oem-row${r.other ? ' other' : ''}">
+      ${rows.length ? `<h2 class="section-title">OEM share, by OEM <small>${split ? esc(hRange) : `${esc(L.periodLabel || yrWord(N) + ' total')}, not split by year`}</small></h2>
+      <div class="card section oem-list">${rows.map((r, i) => `${i === 12 && rows.length > 14 ? `<details class="oem-more"><summary>Show ${rows.length - 12} more OEMs</summary>` : ''}<div class="oem-row${r.other ? ' other' : ''}">
           <div class="oem-name">${esc(r.oem)}${r.coll.length ? `<span class="muted small"> · ${mt(r.collected, 1)} used oil collected</span>` : ''}</div>
           <div class="oem-val">${mt(r.liab, 0)}<span class="muted small"> · ${pct(r.liab, !split && total ? Math.max(total, oemTotal) : oemTotal)}%</span></div>
-          <span class="hbar"><span style="width:${(r.liab / maxL) * 100}%"></span></span></div>`).join('')}
+          <span class="hbar"><span style="width:${(r.liab / maxL) * 100}%"></span></span></div>${i === rows.length - 1 && rows.length > 14 ? '</details>' : ''}`).join('')}
         ${!split && total && total - oemTotal > 1 ? `<div class="oem-row other"><div class="oem-name">Not linked to a named OEM</div><div class="oem-val">${mt(total - oemTotal, 0)}<span class="muted small"> · ${pct(total - oemTotal, total)}% of all</span></div></div>` : ''}
         <div class="oem-row total"><div class="oem-name">Total${L && L.oemCount ? ` <span class="muted small">· ${L.oemCount} OEMs</span>` : ''}</div><div class="oem-val">${mt(!split && total ? Math.max(total, oemTotal) : oemTotal, 0)}</div></div></div>
       ${L && L.companyTotal && split ? `<p class="muted small section">This page covers liability tied to OEM supply, ${mt(total, 0)} over ${yrWord(N)}. ${esc(L.companyTotalSource || 'Company figures')} puts Gulf's full EPR liability at ${mt(L.companyTotal, 0)}.</p>` : ''}` : ''}

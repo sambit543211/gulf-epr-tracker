@@ -659,3 +659,4 @@ ol.timeline li b { color: var(--text-primary); }
 .tk.est { border: 1px dashed var(--border); }
 .toolbar .vend-pill { flex: none; }
 .detail .table-wrap + .kv { margin-top: 14px; }
+.oem-more summary { cursor: pointer; font-weight: 600; color: var(--accent); padding: 10px 0; }
