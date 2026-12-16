@@ -362,7 +362,7 @@
     if (!t) return null;
     const pick = (get, labels) => { for (const l of labels) { const v = num(get(l)); if (v != null) return v; } return null; };
     const out = readRecords(t, key).map(({ get }) => {
-      const direct = pick(get, ['Gulf Direct Liability (MT)', 'Direct Liability (MT)']);
+      let direct = pick(get, ['Gulf Direct Liability (MT)', 'Direct Liability (MT)']);
       const oem = pick(get, ['OEM Liability (MT)']);
       const viaRrbo = pick(get, ['Certificates via RRBO (MT)', 'Via RRBO (MT)']);
       const bought = pick(get, ['Certificates Bought (MT)', 'Bought (MT)']);
@@ -371,10 +371,13 @@
       if (target != null && target <= 1) target *= 100;
       let liability = pick(get, ['Total Liability (MT)', 'Liability (MT)', 'Target (MT)', 'EPR Target (MT)', 'Obligation (MT)']);
       if (liability == null && (direct != null || oem != null)) liability = (direct || 0) + (oem || 0);
+      // Total includes the OEM share: Gulf's own (non-OEM) part is what is left once OEMs register and take theirs.
+      let directDerived = false;
+      if (direct == null && liability != null && oem != null) { direct = Math.max(0, liability - oem); directDerived = true; }
       let fulfilled = pick(get, ['Total Certificates (MT)', 'Fulfilled (MT)', 'Filed (MT)', 'Complied (MT)', 'Certificates Filed (MT)', 'EPR Certificates Filed (MT)', 'Achieved (MT)']);
       if (fulfilled == null && (viaRrbo != null || bought != null)) fulfilled = (viaRrbo || 0) + (bought || 0);
       return {
-        fy: fyLabel(get(key)), direct, oem, liability, viaRrbo, bought, fulfilled, rate, target,
+        fy: fyLabel(get(key)), direct, directDerived, oem, liability, viaRrbo, bought, fulfilled, rate, target,
         status: str(get('Status')), remarks: str(get('Remarks')),
         filedOn: excelDate(get('Filed On')) || excelDate(get('Filing Date')),
       };
