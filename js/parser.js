@@ -355,20 +355,47 @@
     return { source: 'Workbook, sheet "' + t.sheet + '"', rows: [...byOem.values()], yearList: [...new Set(recs.map((r) => r.fy).filter(Boolean))] };
   }
 
-  /** Optional year summary: FY | Liability (MT) | Fulfilled (MT) | Status [| Filed On]. */
+  /** Year summary (EPR Compliance tab): FY | Status | Gulf Direct / OEM / Total Liability | Certificates via RRBO / Bought | Filed On. */
   function parseEprYears(wb) {
     let t = null, key = null;
     for (const k of ['FY', 'Financial Year', 'Year']) { t = findTable(wb, [k, 'Status'], { optional: true, firstWins: true }); if (t) { key = k; break; } }
     if (!t) return null;
     const pick = (get, labels) => { for (const l of labels) { const v = num(get(l)); if (v != null) return v; } return null; };
-    const out = readRecords(t, key).map(({ get }) => ({
-      fy: fyLabel(get(key)),
-      liability: pick(get, ['Liability (MT)', 'Target (MT)', 'EPR Target (MT)', 'Obligation (MT)']),
-      fulfilled: pick(get, ['Fulfilled (MT)', 'Filed (MT)', 'Complied (MT)', 'Certificates Filed (MT)', 'EPR Certificates Filed (MT)', 'Achieved (MT)']),
-      status: str(get('Status')),
-      filedOn: excelDate(get('Filed On')) || excelDate(get('Filing Date')),
-    })).filter((r) => r.fy);
+    const out = readRecords(t, key).map(({ get }) => {
+      const direct = pick(get, ['Gulf Direct Liability (MT)', 'Direct Liability (MT)']);
+      const oem = pick(get, ['OEM Liability (MT)']);
+      const viaRrbo = pick(get, ['Certificates via RRBO (MT)', 'Via RRBO (MT)']);
+      const bought = pick(get, ['Certificates Bought (MT)', 'Bought (MT)']);
+      let liability = pick(get, ['Total Liability (MT)', 'Liability (MT)', 'Target (MT)', 'EPR Target (MT)', 'Obligation (MT)']);
+      if (liability == null && (direct != null || oem != null)) liability = (direct || 0) + (oem || 0);
+      let fulfilled = pick(get, ['Total Certificates (MT)', 'Fulfilled (MT)', 'Filed (MT)', 'Complied (MT)', 'Certificates Filed (MT)', 'EPR Certificates Filed (MT)', 'Achieved (MT)']);
+      if (fulfilled == null && (viaRrbo != null || bought != null)) fulfilled = (viaRrbo || 0) + (bought || 0);
+      return {
+        fy: fyLabel(get(key)), direct, oem, liability, viaRrbo, bought, fulfilled,
+        status: str(get('Status')), remarks: str(get('Remarks')),
+        filedOn: excelDate(get('Filed On')) || excelDate(get('Filing Date')),
+      };
+    }).filter((r) => r.fy);
     return out.length ? out : null;
+  }
+
+  /** Tanker-wise deliveries (PO Deliveries tab): one row per tanker / lot of a PO. */
+  function parseDeliveries(wb) {
+    const t = findTable(wb, ['PO Entry ID', 'Quantity (MT)', 'Expected Arrival Date'], { optional: true, firstWins: true });
+    if (!t) return [];
+    return readRecords(t, 'PO Entry ID').map(({ get, row }) => {
+      const status = str(get('Status')) || 'Planned';
+      const actual = excelDate(get('Actual Arrival Date'));
+      const qty = num(get('Quantity (MT)')) || 0;
+      const received = num(get('Received (MT)'));
+      return {
+        poId: str(get('PO Entry ID')), lot: str(get('Tanker / Lot No.')), qty,
+        expDispatch: excelDate(get('Expected Dispatch Date')), expected: excelDate(get('Expected Arrival Date')),
+        actual, received: received != null ? received : (actual || /arrived/i.test(status) ? qty : 0),
+        status, vehicle: str(get('Vehicle / LR No.')), plant: str(get('Destination Plant')), remarks: str(get('Remarks')), excelRow: row,
+        arrived: !!actual || /arrived/i.test(status), cancelled: /cancel/i.test(status),
+      };
+    }).filter((d) => d.poId);
   }
 
   const DAY = 86400000;
@@ -404,13 +431,45 @@
     return { overallLead: overall };
   }
 
+  /** Give each PO its tanker list; a PO with no rows gets one implied tanker for its balance. */
+  function attachTankers(procurement, deliveries) {
+    const byPo = new Map();
+    deliveries.forEach((d) => { const l = byPo.get(d.poId) || []; l.push(d); byPo.set(d.poId, l); });
+    procurement.forEach((r) => {
+      r.tankers = (byPo.get(r.id) || []).map((d) => Object.assign({}, d, { plant: d.plant || r.plant }));
+      r.tankers.forEach((d, i) => { d.po = r; if (!d.lot) d.lot = 'T' + (i + 1); });
+      // An explicit expected arrival on a pending tanker beats an estimate.
+      const pend = r.tankers.filter((d) => !d.arrived && !d.cancelled && d.expected).sort((a, b) => a.expected - b.expected);
+      if (pend.length && !r.delivered && !r.cancelled) r.expectedDate = pend[0].expected;
+    });
+  }
+
+  /** Pending tankers without a date inherit the PO's (possibly estimated) expected date. */
+  function attachTankerDates(procurement, asOf) {
+    procurement.forEach((r) => {
+      if (!r.tankers.length && !r.cancelled && r.balance > 0.001) {
+        r.tankers.push({ poId: r.id, lot: 'Balance', qty: r.balance, expected: r.expectedDate, implied: true, status: r.inTransit ? 'In transit' : 'Planned', plant: r.plant, received: 0, arrived: false, cancelled: false, po: r });
+      }
+      r.tankers.forEach((d) => {
+        d.estimated = false;
+        if (!d.arrived && !d.cancelled && !d.expected) { d.expected = r.expectedDate; d.estimated = !!r.expectedEst || !!d.implied && r.expectedEst; }
+        if (d.implied) d.estimated = !!r.expectedEst;
+        d.overdue = !d.arrived && !d.cancelled && d.expected && d.expected < asOf;
+      });
+    });
+  }
+
   function parse(arrayBuffer, fileName) {
     const wb = XLSX.read(arrayBuffer, { type: 'array', cellDates: false, cellFormula: false, cellHTML: false, cellStyles: false });
     const procurement = parseProcurement(wb);
     if (!procurement.length) throw new Error('The procurement journal has no entries.');
     const asOf = excelDate(findLabelValue(wb, 'AS-OF DATE')) || excelDate(findLabelValue(wb, 'As-of date')) || new Date();
+    const deliveries = parseDeliveries(wb);
+    attachTankers(procurement, deliveries);
     const lead = enrichProcurement(procurement, parseArrivals(wb), asOf);
+    attachTankerDates(procurement, asOf);
     return {
+      deliveries,
       overallLead: lead.overallLead,
       plan: parsePlan(wb),
       oemLiability: parseOemLiability(wb),
