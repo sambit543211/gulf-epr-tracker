@@ -776,6 +776,7 @@
   // ---------- EPR compliance model (shared by Home and the Compliance view) ----------
   const fyOf = (d) => { if (!d) return null; const y = d.getUTCMonth() >= 3 ? d.getUTCFullYear() : d.getUTCFullYear() - 1; return 'FY' + String(y % 100).padStart(2, '0') + '-' + String((y + 1) % 100).padStart(2, '0'); };
   const fyRange = (fy) => { const y = EPRParser.fyStart(fy); return [Date.UTC(y, 3, 1), Date.UTC(y + 1, 3, 1)]; };
+  const STATUS_NOT = /to be|not |yet|pending|due|awaited|upcoming/i;
   const STATUS_FILED = /filed|submitted|complete|closed|done/i, STATUS_WAIT = /await|pending|due|open|in progress/i;
 
   /** One entry per EPR year: liability, credits filed (closed years) or secured so far (open years), filing status. */
@@ -800,14 +801,15 @@
       const secured = sum(pos, (r) => r.eprCommitted) + sum(cols, (c) => c.eprCommitted);
       const transferred = sum(pos, (r) => Math.min(r.eprTransferred, r.eprCommitted)) + sum(cols, (c) => c.eprTransferred);
       const raw = w.status || sd.status || '';
-      const kind = STATUS_FILED.test(raw) ? 'filed' : STATUS_WAIT.test(raw) ? 'awaited' : to <= asOf ? 'awaited' : 'upcoming';
+      const when0 = asOf >= from && asOf < to ? 'current' : to <= asOf ? 'past' : 'future';
+      const kind = STATUS_NOT.test(raw) ? (to <= asOf || when0 === 'current' ? 'awaited' : 'upcoming') : STATUS_FILED.test(raw) ? 'filed' : STATUS_WAIT.test(raw) ? 'awaited' : to <= asOf ? 'awaited' : 'upcoming';
       const when = asOf >= from && asOf < to ? 'current' : to <= asOf ? 'past' : 'future';
       const assumed = w.fulfilled == null && sd.fulfilled == null && !!sd.fulfilledAssumed && kind === 'filed' && liability != null;
       return { fy, n: i + 1, liability, fulfilled: w.fulfilled != null ? w.fulfilled : sd.fulfilled != null ? sd.fulfilled : assumed ? liability : null, assumed,
         genuine: sd.genuine != null ? sd.genuine : null, coBranded: sd.coBranded != null ? sd.coBranded : null,
         secured, transferred, kind, when, filedOn: w.filedOn || null, daysLeft: when === 'current' ? daysBetween(asOf, to) : null,
         direct: w.direct != null ? w.direct : null, oem: w.oem != null ? w.oem : null, viaRrbo: w.viaRrbo != null ? w.viaRrbo : null, bought: w.bought != null ? w.bought : null,
-        remarks: w.remarks || '', collected: sum(cols, (c) => c.usedOilMT), rrboMT: sum(pos, (r) => r.received) };
+        remarks: w.remarks || '', rate: w.rate != null ? w.rate : null, target: w.target != null ? w.target : null, collected: sum(cols, (c) => c.usedOilMT), rrboMT: sum(pos, (r) => r.received) };
     });
   }
   const yearPill = (y) => (y.kind === 'filed' ? pill('good', 'Filed') : y.kind === 'awaited' ? pill('warning', 'Filing awaited') : pill('neutral', 'Upcoming'));
@@ -1227,19 +1229,19 @@
     return `<h2 class="section-title">Liability and certificates <small>all ${ys.length} years, MT</small></h2>
       <div class="grid g-2 section">
         <div class="card">
-          <h3>Total liability ${mt(TL, 0)}</h3><p class="hint">Gulf direct (own sales, non-OEM) + OEM</p>
+          <h3>Total liability ${mt(TL, 0)}</h3><p class="hint">Gulf direct (own sales, non-OEM) + OEM · ≈ ${money(TL * 8 / 100, true)} at ₹8/kg</p>
           <div class="bar3 big">${seg(tot('direct'), '--series-1')}${seg(tot('oem'), '--series-3')}</div>
           <div class="flow-legs two"><div><i style="background:var(--series-1)"></i>Gulf direct<b>${mt(tot('direct'), 0)}</b><small>${pct(tot('direct'), TL)}%</small></div><div><i style="background:var(--series-3)"></i>OEM<b>${mt(tot('oem'), 0)}</b><small>${pct(tot('oem'), TL)}%</small></div></div>
         </div>
         <div class="card">
-          <h3>Certificates ${mt(TC, 0)} <span class="muted small">· ${pct(TC, TL)}% of liability</span></h3><p class="hint">Obtained with RRBO purchases + bought outright</p>
+          <h3>Certificates ${mt(TC, 0)} <span class="muted small">· ${pct(TC, TL)}% of liability</span></h3><p class="hint">Obtained with RRBO purchases + bought outright${TB ? ` · ${money(sum(ys, (y) => (y.bought && y.rate ? y.bought * y.rate / 100 : 0)))} spent buying` : ''}</p>
           <div class="bar3 big">${seg(TR, '--series-1')}${seg(TB, '--series-2')}${seg(Math.max(0, TL - TC), '--surface-3')}</div>
           <div class="flow-legs"><div><i style="background:var(--series-1)"></i>Via RRBO<b>${mt(TR, 0)}</b></div><div><i style="background:var(--series-2)"></i>Bought<b>${mt(TB, 0)}</b></div><div><i style="background:var(--surface-3)"></i>Still to cover<b>${mt(Math.max(0, TL - TC), 0)}</b></div></div>
         </div>
       </div>
-      <div class="table-wrap section"><table><thead><tr><th>Year</th><th>Status</th><th class="n">Gulf direct</th><th class="n">OEM</th><th class="n">Total liability</th><th class="n">Via RRBO</th><th class="n">Bought</th><th class="n">Certificates</th><th class="n">Gap</th><th class="n">Used oil collected</th></tr></thead>
-        <tbody>${ys.map((y, i) => `<tr><td><b>${esc(y.fy)}</b>${y.remarks ? `<div class="muted small">${esc(y.remarks)}</div>` : ''}</td><td>${yearPill(y)}</td><td class="n">${n(y.direct)}</td><td class="n">${n(y.oem)}</td><td class="n"><b>${n(L[i] || null)}</b></td><td class="n">${n(y.viaRrbo)}</td><td class="n">${n(y.bought)}</td><td class="n"><b>${n(C[i] || null)}</b>${L[i] ? `<div class="muted small">${pct(C[i], L[i])}%</div>` : ''}</td><td class="n">${L[i] ? (L[i] - C[i] > 0.5 ? `<b class="overdue">${inr(L[i] - C[i], 0)}</b>` : pill('good', 'Covered')) : '–'}</td><td class="n">${inr(y.collected, 1)}</td></tr>`).join('')}</tbody>
-        <tfoot><tr><td colspan="2">All years</td><td class="n">${inr(tot('direct'), 0)}</td><td class="n">${inr(tot('oem'), 0)}</td><td class="n">${inr(TL, 0)}</td><td class="n">${inr(TR, 0)}</td><td class="n">${inr(TB, 0)}</td><td class="n">${inr(TC, 0)}</td><td class="n">${inr(Math.max(0, TL - TC), 0)}</td><td class="n">${inr(tot('collected'), 1)}</td></tr></tfoot></table></div>
+      <div class="table-wrap section"><table><thead><tr><th>Year</th><th>Status</th><th class="n">Gulf direct</th><th class="n">OEM</th><th class="n">Total liability</th><th class="n">Via RRBO</th><th class="n">Bought</th><th class="n">Cost of bought</th><th class="n">Certificates</th><th class="n">Gap</th><th class="n">Used oil collected</th></tr></thead>
+        <tbody>${ys.map((y, i) => `<tr><td><b>${esc(y.fy)}</b>${y.target ? `<div class="muted small">target ${inr(y.target, 0)}%</div>` : ''}${y.remarks ? `<div class="muted small">${esc(y.remarks)}</div>` : ''}</td><td>${yearPill(y)}</td><td class="n">${n(y.direct)}</td><td class="n">${n(y.oem)}</td><td class="n"><b>${n(L[i] || null)}</b></td><td class="n">${n(y.viaRrbo)}</td><td class="n">${n(y.bought)}</td><td class="n">${y.bought && y.rate ? money(y.bought * y.rate / 100) + `<div class="muted small">@ ₹${inr(y.rate, 2)}/kg</div>` : '–'}</td><td class="n"><b>${n(C[i] || null)}</b>${L[i] ? `<div class="muted small">${pct(C[i], L[i])}%</div>` : ''}</td><td class="n">${L[i] ? (L[i] - C[i] > 0.5 ? `<b class="overdue">${inr(L[i] - C[i], 0)}</b>` : pill('good', 'Covered')) : '–'}</td><td class="n">${inr(y.collected, 1)}</td></tr>`).join('')}</tbody>
+        <tfoot><tr><td colspan="2">All years</td><td class="n">${inr(tot('direct'), 0)}</td><td class="n">${inr(tot('oem'), 0)}</td><td class="n">${inr(TL, 0)}</td><td class="n">${inr(TR, 0)}</td><td class="n">${inr(TB, 0)}</td><td class="n">${money(sum(ys, (y) => (y.bought && y.rate ? y.bought * y.rate / 100 : 0)))}</td><td class="n">${inr(TC, 0)}</td><td class="n">${inr(Math.max(0, TL - TC), 0)}</td><td class="n">${inr(tot('collected'), 1)}</td></tr></tfoot></table></div>
       <p class="muted small">Filed means the annual return is in; it does not by itself mean certificates were bought. Figures come from the EPR Compliance tab of the Google Sheet. Used oil collected is from the collection log, by pickup date.</p>`;
   }
   function renderOem() {

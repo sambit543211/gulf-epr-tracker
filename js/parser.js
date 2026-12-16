@@ -366,12 +366,15 @@
       const oem = pick(get, ['OEM Liability (MT)']);
       const viaRrbo = pick(get, ['Certificates via RRBO (MT)', 'Via RRBO (MT)']);
       const bought = pick(get, ['Certificates Bought (MT)', 'Bought (MT)']);
+      const rate = pick(get, ['Bought Rate (₹/kg)', 'Bought Rate (Rs/kg)', 'Purchase Rate (₹/kg)', 'Purchase Rate (Rs/kg)', 'Rate (₹/kg)']);
+      let target = pick(get, ['EPR Target (%)', 'EPR Target %', 'Target (%)']);
+      if (target != null && target <= 1) target *= 100;
       let liability = pick(get, ['Total Liability (MT)', 'Liability (MT)', 'Target (MT)', 'EPR Target (MT)', 'Obligation (MT)']);
       if (liability == null && (direct != null || oem != null)) liability = (direct || 0) + (oem || 0);
       let fulfilled = pick(get, ['Total Certificates (MT)', 'Fulfilled (MT)', 'Filed (MT)', 'Complied (MT)', 'Certificates Filed (MT)', 'EPR Certificates Filed (MT)', 'Achieved (MT)']);
       if (fulfilled == null && (viaRrbo != null || bought != null)) fulfilled = (viaRrbo || 0) + (bought || 0);
       return {
-        fy: fyLabel(get(key)), direct, oem, liability, viaRrbo, bought, fulfilled,
+        fy: fyLabel(get(key)), direct, oem, liability, viaRrbo, bought, fulfilled, rate, target,
         status: str(get('Status')), remarks: str(get('Remarks')),
         filedOn: excelDate(get('Filed On')) || excelDate(get('Filing Date')),
       };
