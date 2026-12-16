@@ -413,8 +413,11 @@
     procurement.forEach((r) => {
       const a = arrivals.get(r.id);
       r.arrivalDate = r.deliveredDate || (a && a.date) || null;
-      r.received = r.delivered ? (r.dispatched != null ? r.dispatched : r.poQty) : 0;
-      r.inTransit = !r.delivered && r.dispatched ? r.dispatched : 0;
+      // Tanker rows (PO Deliveries tab) count as received once marked Arrived, even before "Delivered?" is ticked.
+      const tk = (r.tankers || []).filter((t) => !t.cancelled);
+      const tRecv = tk.filter((t) => t.arrived).reduce((x, t) => x + (t.received || t.qty || 0), 0);
+      r.received = r.delivered ? (r.dispatched != null ? r.dispatched : r.poQty) : tRecv;
+      r.inTransit = r.delivered ? 0 : tk.length ? tk.filter((t) => !t.arrived && /transit|dispatch/i.test(t.status)).reduce((x, t) => x + t.qty, 0) : (r.dispatched || 0);
       r.balance = r.cancelled ? 0 : Math.max(0, r.poQty - r.received);
       r.leadDays = r.arrivalDate && r.poDate ? Math.round((r.arrivalDate - r.poDate) / DAY) : null;
       r.realisation = r.cancelled ? 'Cancelled' : r.totalCommitted > 0 && r.totalRealised >= r.totalCommitted - 0.01 ? 'Realised'
@@ -456,8 +459,10 @@
   /** Pending tankers without a date inherit the PO's (possibly estimated) expected date. */
   function attachTankerDates(procurement, asOf) {
     procurement.forEach((r) => {
-      if (!r.tankers.length && !r.cancelled && r.balance > 0.001) {
-        r.tankers.push({ poId: r.id, lot: 'Balance', qty: r.balance, expected: r.expectedDate, implied: true, status: r.inTransit ? 'In transit' : 'Planned', plant: r.plant, received: 0, arrived: false, cancelled: false, po: r });
+      const pendingQty = r.tankers.filter((t) => !t.arrived && !t.cancelled).reduce((x, t) => x + t.qty, 0);
+      const gap = r.balance - pendingQty;
+      if (!r.cancelled && !r.delivered && gap > 0.5) {
+        r.tankers.push({ poId: r.id, lot: 'Balance', qty: Math.round(gap * 100) / 100, expected: r.expectedDate, implied: true, status: r.inTransit ? 'In transit' : 'Planned', plant: r.plant, received: 0, arrived: false, cancelled: false, po: r });
       }
       r.tankers.forEach((d) => {
         d.estimated = false;

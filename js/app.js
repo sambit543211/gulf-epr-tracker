@@ -589,7 +589,7 @@
     const end = cm, trendMonths = Array.from({ length: 6 }, (_, i) => addMonths(end, i - 5));
     const trend = [
       { label: 'Ordered (POs placed)', color: '--series-1', data: trendMonths.map((mo) => sum(scope.filter((r) => !r.cancelled && r.month === mo), (r) => r.poQty)) },
-      { label: 'Arrived at plants', color: '--series-3', data: trendMonths.map((mo) => sum(scope.filter((r) => r.delivered && r.arrivalDate && monthOf(r.arrivalDate) === mo), (r) => r.received)) },
+      { label: 'Arrived at plants', color: '--series-3', data: trendMonths.map((mo) => sum(scope.filter((r) => r.received > 0 && r.arrivalDate && monthOf(r.arrivalDate) === mo), (r) => r.received)) },
     ];
 
     root.innerHTML = `
@@ -706,7 +706,7 @@
     const m = state.model, all = posInScope(), sm = selMonth();
     const pm = sm ? addMonths(sm, -1) : null, pmL = pm ? MONTHS[new Date(pm).getUTCMonth()] : '';
     const raised = (mo) => all.filter((r) => !r.cancelled && (mo == null || r.month === mo));
-    const arrived = (mo) => all.filter((r) => r.delivered && r.arrivalDate && (mo == null || monthOf(r.arrivalDate) === mo));
+    const arrived = (mo) => all.filter((r) => r.received > 0 && r.arrivalDate && (mo == null || monthOf(r.arrivalDate) === mo));
     const cur = raised(sm), prev = pm ? raised(pm) : null;
     const arrCur = arrived(sm), arrPrev = pm ? arrived(pm) : null;
     const open = openPOs(all), overdue = open.filter((r) => r.overdue);
@@ -1103,9 +1103,9 @@
       <p class="muted small">"Stock after arrival" adds each delivery to today's stock in date order, before any use. That is the worst case if blending slows down.</p>`;
     }).join('');
 
-    const months = [...new Set(m.stock.usage.filter(inPlant).map((u) => u.month).concat(m.procurement.filter((r) => r.delivered && r.arrivalDate && inPlant(r)).map((r) => monthOf(r.arrivalDate))))].sort((a, b) => a - b);
+    const months = [...new Set(m.stock.usage.filter(inPlant).map((u) => u.month).concat(m.procurement.filter((r) => r.received > 0 && r.arrivalDate && inPlant(r)).map((r) => monthOf(r.arrivalDate))))].sort((a, b) => a - b);
     const recvSeries = [
-      { label: 'Arrived', color: '--series-1', data: months.map((mo) => sum(m.procurement.filter((r) => r.delivered && r.arrivalDate && inPlant(r) && monthOf(r.arrivalDate) === mo), (r) => r.received)) },
+      { label: 'Arrived', color: '--series-1', data: months.map((mo) => sum(m.procurement.filter((r) => r.received > 0 && r.arrivalDate && inPlant(r) && monthOf(r.arrivalDate) === mo), (r) => r.received)) },
       { label: 'Used in blending', color: '--series-3', data: months.map((mo) => sum(m.stock.usage.filter((u) => inPlant(u) && u.month === mo), (u) => u.mt)) },
     ];
     root.innerHTML = `${sections || '<p class="muted">No plant stock data in the workbook.</p>'}
