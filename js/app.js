@@ -538,26 +538,39 @@
   function flowOf(rows) {
     const act = rows.filter((r) => !r.cancelled);
     const ordered = sum(act, (r) => r.poQty), recv = sum(act, (r) => r.received);
-    const transit = sum(act.filter((r) => !r.delivered), (r) => r.inTransit);
-    return { act, ordered, recv, transit, rest: Math.max(0, ordered - recv - transit), toCome: sum(act, (r) => r.balance) };
+    const open = act.filter((r) => !r.delivered);
+    const transit = sum(open, (r) => Math.min(r.inTransit, r.balance));
+    // Pending = still with the vendor, not dispatched. Delivered POs that came in short are closed, not pending.
+    const rest = sum(open, (r) => Math.max(0, r.balance - Math.min(r.inTransit, r.balance)));
+    return { act, ordered, recv, transit, rest, short: Math.max(0, ordered - recv - transit - rest), toCome: transit + rest };
   }
   const flowBar = (f, label) => `<div class="bar3 big" role="img" aria-label="${esc(label || '')} ${pct(f.recv, f.ordered)}% arrived, ${pct(f.transit, f.ordered)}% on the way">
-      <div style="flex:${f.recv};background:var(--series-1)"></div><div style="flex:${f.transit};background:var(--series-3)"></div><div style="flex:${f.rest};background:var(--series-2)"></div></div>`;
+      ${[[f.recv, 1], [f.transit, 3], [f.rest, 2]].filter(([v]) => v > 0.01).map(([v, c]) => `<div style="flex:${v};background:var(--series-${c})"></div>`).join('')}</div>`;
 
   // ---------- 1. Home: this month's orders ----------
   function renderHome() {
     const m = state.model, cm = monthOf(m.asOf), lm = addMonths(cm, -1);
-    const sel = state.home.mo === 'all' ? 'all' : state.home.mo || cm;
+    const sel = state.home.mo === 'all' || state.home.mo === 'every' ? state.home.mo : state.home.mo || cm;
     const scope = posInScope();
-    const rows = sel === 'all' ? openPOs(scope) : scope.filter((r) => r.month === sel);
+    const rows = sel === 'all' ? openPOs(scope) : sel === 'every' ? scope : scope.filter((r) => r.month === sel);
     const f = flowOf(rows);
     const value = sum(f.act, (r) => valueL(r, r.poQty)), valueRecv = sum(f.act, (r) => valueL(r, r.received));
+    const openA = f.act.filter((r) => !r.delivered);
+    const valueTransit = sum(openA, (r) => valueL(r, Math.min(r.inTransit, r.balance)));
+    const valuePend = sum(openA, (r) => valueL(r, Math.max(0, r.balance - Math.min(r.inTransit, r.balance))));
+    const nOf = (fn) => f.act.filter(fn).length;
+    const four = [
+      { k: 'ordered', label: 'Ordered', mt: f.ordered, color: 'var(--hero-fg-2)', sub: `${f.act.length} PO${f.act.length === 1 ? '' : 's'}${value ? ' · ' + money(value) : ''}` },
+      { k: 'delivered', label: 'Delivered', mt: f.recv, color: 'var(--series-1)', sub: `${pct(f.recv, f.ordered)}%${valueRecv ? ' · ' + money(valueRecv) : ''}` },
+      { k: 'transit', label: 'In transit', mt: f.transit, color: 'var(--series-3)', sub: f.transit > 0.01 ? `${nOf((r) => !r.delivered && r.inTransit > 0.01)} PO${nOf((r) => !r.delivered && r.inTransit > 0.01) === 1 ? '' : 's'}${valueTransit ? ' · ' + money(valueTransit) : ''}` : 'nothing dispatched' },
+      { k: 'pending', label: 'Pending', mt: f.rest, color: 'var(--series-2)', sub: `not dispatched${valuePend ? ' · ' + money(valuePend) : ''}` },
+    ];
     const pend = pendingTankers(rows).sort(byDate);
     const late = pend.filter((t) => t.overdue);
     const next = pend.find((t) => !t.overdue && t.expected);
     const arrivedT = f.act.flatMap((r) => r.tankers.filter((t) => t.arrived)).sort((a, b) => (b.actual ? +b.actual : 0) - (a.actual ? +a.actual : 0));
     const groups = arrivalGroups(pend, m.asOf);
-    const selName = sel === 'all' ? 'All open POs' : 'POs placed in ' + fmonth(sel);
+    const selName = sel === 'all' ? 'All open POs' : sel === 'every' ? 'All POs to date' : 'POs placed in ' + fmonth(sel);
     const chip = (v, label, sub) => `<button class="chip" data-home-mo="${v}" aria-pressed="${String(sel) === String(v)}">${label}<small>${sub}</small></button>`;
     const nPO = (fn) => scope.filter(fn).filter((r) => !r.cancelled).length;
 
@@ -596,18 +609,15 @@
       <div class="home-top section">
         <div class="pulse orders">
           <div class="seg hero-seg no-print" role="group" aria-label="Which orders">
-            ${chip(cm, 'This month', MONTHS[new Date(cm).getUTCMonth()] + ' · ' + nPO((r) => r.month === cm))}${chip(lm, 'Last month', MONTHS[new Date(lm).getUTCMonth()] + ' · ' + nPO((r) => r.month === lm))}${chip('all', 'All open', String(openPOs(scope).length) + ' POs')}
+            ${chip(cm, 'This month', MONTHS[new Date(cm).getUTCMonth()] + ' · ' + nPO((r) => r.month === cm))}${chip(lm, 'Last month', MONTHS[new Date(lm).getUTCMonth()] + ' · ' + nPO((r) => r.month === lm))}${chip('all', 'All open', String(openPOs(scope).length) + ' POs')}${chip('every', 'All POs', String(nPO(() => true)) + ' total')}
           </div>
           <div class="eyebrow">${esc(selName)}${state.filters.plant ? ' · ' + esc(state.filters.plant) : ''}${state.filters.refiner ? ' · ' + esc(f.act[0] ? f.act[0].supplier : '') : ''}</div>
-          <div class="big">${inr(f.ordered, 0)} <span class="unit">MT ordered</span></div>
-          <div class="line">${f.act.length} PO${f.act.length === 1 ? '' : 's'}${value ? ` · order value <b>${money(value)}</b>` : ''}${next ? ` · next tanker <b>${fshort(next.expected)}</b>` : ''}${late.length ? ` · <b class="late-txt">${late.length} late</b>` : ''}</div>
-          ${flowBar(f, 'Orders')}
-          <div class="flow-legs">
-            <div><i style="background:var(--series-1)"></i>Arrived<b>${inr(f.recv, 1)} MT</b><small>${pct(f.recv, f.ordered)}%${valueRecv ? ' · ' + money(valueRecv) : ''}</small></div>
-            <div><i style="background:var(--series-3)"></i>On the way<b>${inr(f.transit, 1)} MT</b><small>dispatched</small></div>
-            <div><i style="background:var(--series-2)"></i>Yet to dispatch<b>${inr(f.rest, 1)} MT</b><small>with vendors</small></div>
+          <div class="four">
+            ${four.map((x) => `<div class="four-k k-${x.k}"><span class="fl"><i style="background:${x.color}"></i>${x.label}</span><b>${x.mt < 0.05 ? "0" : inr(x.mt, x.mt >= 100 ? 0 : 1)}<small> MT</small></b><span class="fs">${x.sub}</span></div>`).join('')}
           </div>
-          <button class="go-pill no-print" data-goto="sourcing||${sel === 'all' ? 'all' : 'month'}">See these POs <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+          ${flowBar(f, 'Orders')}
+          <div class="line">${next ? `Next tanker <b>${fshort(next.expected)}</b>` : f.toCome > 0.01 ? 'No tanker dates yet' : 'All delivered'}${late.length ? ` · <b class="late-txt">${late.length} late</b>` : ''}${f.short > 0.5 ? ` · ${inr(f.short, 1)} MT short-closed on delivered POs` : ''}</div>
+          <button class="go-pill no-print" data-goto="sourcing||${sel === 'all' || sel === 'every' ? 'all' : 'month'}">See these POs <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
         </div>
         <div class="card arrivals">
           <div class="card-head"><div><h3>Expected arrivals</h3><p class="hint">${pend.length} tanker${pend.length === 1 ? '' : 's'}, ${inr(sum(pend, (t) => t.qty), 0)} MT still to come${pend.some((t) => t.estimated) ? ' · dotted dates are estimates' : ''}</p></div></div>
@@ -630,7 +640,7 @@
         ${chartCard('chTrend', 'Ordered vs arrived, last 6 months', 'RRBO ordered (by PO month) and arrived at plants (by arrival date), MT', trendMonths.map(fmonth), trend, {})}
       </div>
       ${complianceStrip()}`;
-    root.querySelectorAll('[data-home-mo]').forEach((b) => b.addEventListener('click', () => { state.home.mo = b.dataset.homeMo === 'all' ? 'all' : +b.dataset.homeMo; render(); }));
+    root.querySelectorAll('[data-home-mo]').forEach((b) => b.addEventListener('click', () => { state.home.mo = /^(all|every)$/.test(b.dataset.homeMo) ? b.dataset.homeMo : +b.dataset.homeMo; render(); }));
     root.querySelectorAll('[data-vendor]').forEach((el) => {
       const go = () => { state.filters.refiner = el.dataset.vendor; state.po.stage = ''; state.po.scope = 'all'; state.filters.month = ''; buildFilters(); setTab('sourcing'); };
       el.addEventListener('click', go); el.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
