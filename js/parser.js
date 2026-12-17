@@ -117,7 +117,8 @@
       const eprT = n0(get('EPR Credits Transferred (MT)'));
       const eprRate = num(get('EPR Credit Value (₹/kg)'));
       const cancelled = /cancel/i.test(remark) || (poQty === 0 && /cancel|closed/i.test(remark + ' ' + str(get('PO Status'))));
-      const delivered = deliveredFlag === 'yes';
+      // "Yes" only counts when the row shows something actually arrived (a received qty or a date).
+      const delivered = deliveredFlag === 'yes' && (poQty === 0 || (dispatched != null && dispatched > 0) || !!deliveredDate);
       let stage;
       if (cancelled) stage = 'Cancelled';
       else if (delivered) stage = eprC - eprT > 0.01 ? 'Delivered – EPR pending' : 'Completed';
@@ -126,6 +127,7 @@
       else stage = 'Awaiting dispatch';
       const flags = [];
       if (!cancelled && deliveredDate && !delivered) flags.push('Arrival date entered but "Delivered?" is not Yes');
+      if (!cancelled && deliveredFlag === 'yes' && !delivered) flags.push('"Delivered?" is Yes but no received quantity or date');
       if (!cancelled && !deliveredFlag) flags.push('"Delivered?" Yes / No not filled');
       if (eprC > 0 && !eprRate) flags.push('EPR rate blank – EPR saving shows as ₹0');
       if (eprT - eprC > 0.01) flags.push('EPR transferred exceeds committed');
@@ -443,6 +445,45 @@
     return { overallLead: overall };
   }
 
+  /**
+   * The journal may split one PO into rows such as P-008 (delivered part) and P-008B (balance).
+   * Merge them back into one PO so it is counted once, with its parts kept for the detail view.
+   */
+  const SUM_FIELDS = ['poQty', 'eprCommitted', 'eprTransferred', 'eprPending', 'baseCommitted', 'eprSavCommitted',
+    'totalCommitted', 'baseRealised', 'eprSavRealised', 'totalRealised', 'pendingSaving'];
+  function mergeSplitRows(procurement) {
+    const ids = new Set(procurement.map((r) => r.id));
+    const baseOf = (r) => {
+      const m = /^(.*\d)([A-Z])$/i.exec(r.id);
+      return m && ids.has(m[1]) ? m[1] : r.id;
+    };
+    const groups = new Map();
+    procurement.forEach((r) => { const k = baseOf(r); const g = groups.get(k) || []; g.push(r); groups.set(k, g); });
+    const out = [];
+    groups.forEach((g, key) => {
+      if (g.length === 1) { out.push(g[0]); return; }
+      const main = g.find((r) => r.id === key) || g[0];
+      const live = g.filter((r) => !r.cancelled);
+      const m = Object.assign({}, main, { id: key });
+      SUM_FIELDS.forEach((f) => { m[f] = live.reduce((t, r) => t + (r[f] || 0), 0); });
+      const disp = live.filter((r) => r.dispatched != null);
+      m.dispatched = disp.length ? disp.reduce((t, r) => t + r.dispatched, 0) : null;
+      m.cancelled = !live.length;
+      m.delivered = live.length > 0 && live.every((r) => r.delivered);
+      const dates = live.filter((r) => r.deliveredDate).map((r) => +r.deliveredDate);
+      m.deliveredDate = dates.length ? new Date(Math.max(...dates)) : null;
+      m.parts = g.map((r) => ({ id: r.id, qty: r.poQty, received: r.dispatched, date: r.deliveredDate, delivered: r.delivered, remark: r.remark }));
+      m.flags = [].concat(...g.map((r) => r.flags.map((f) => (r.id === key ? f : `${r.id}: ${f}`))));
+      const anyIn = live.some((r) => r.delivered || r.deliveredDate || (r.dispatched || 0) > 0);
+      if (m.cancelled) m.stage = 'Cancelled';
+      else if (m.delivered) m.stage = m.eprPending > 0.01 ? 'Delivered – EPR pending' : 'Completed';
+      else if (anyIn) m.stage = 'Part arrived';
+      else m.stage = 'Awaiting dispatch';
+      out.push(m);
+    });
+    return out;
+  }
+
   /** Give each PO its tanker list; a PO with no rows gets one implied tanker for its balance. */
   function attachTankers(procurement, deliveries) {
     const byPo = new Map();
@@ -475,7 +516,7 @@
 
   function parse(arrayBuffer, fileName) {
     const wb = XLSX.read(arrayBuffer, { type: 'array', cellDates: false, cellFormula: false, cellHTML: false, cellStyles: false });
-    const procurement = parseProcurement(wb);
+    const procurement = mergeSplitRows(parseProcurement(wb));
     if (!procurement.length) throw new Error('The procurement journal has no entries.');
     const asOf = excelDate(findLabelValue(wb, 'AS-OF DATE')) || excelDate(findLabelValue(wb, 'As-of date')) || new Date();
     const deliveries = parseDeliveries(wb);

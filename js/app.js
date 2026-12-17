@@ -44,9 +44,9 @@
   const pill = (kind, label) => `<span class="status st-${kind}"><span class="ic" aria-hidden="true">${ICON[kind]}</span>${esc(label)}</span>`;
   const STAGE_KIND = {
     'Completed': 'good', 'Delivered – EPR pending': 'warning', 'Arrived – confirm delivery': 'warning',
-    'In transit': 'info', 'Partly dispatched': 'info', 'Awaiting dispatch': 'neutral', 'Cancelled': 'neutral',
+    'In transit': 'info', 'Partly dispatched': 'info', 'Part arrived': 'info', 'Awaiting dispatch': 'neutral', 'Cancelled': 'neutral',
   };
-  const STAGE_ORDER = ['Awaiting dispatch', 'Partly dispatched', 'In transit', 'Arrived – confirm delivery', 'Delivered – EPR pending', 'Completed', 'Cancelled'];
+  const STAGE_ORDER = ['Awaiting dispatch', 'Partly dispatched', 'In transit', 'Part arrived', 'Arrived – confirm delivery', 'Delivered – EPR pending', 'Completed', 'Cancelled'];
   const REAL_KIND = { 'Realised': 'good', 'Partly realised': 'warning', 'Not yet realised': 'neutral', 'Cancelled': 'neutral' };
 
   // ---------- data loading ----------
@@ -1063,7 +1063,7 @@
           ${kv('Saving vs virgin', r.delta == null ? '–' : '₹' + inr(r.delta, 2) + '/kg')}${kv('EPR rate', r.eprRate ? '₹' + inr(r.eprRate, 2) + '/kg' : '<span style="color:var(--critical)">not entered</span>')}
           ${kv('Committed saving', `${lakh(r.totalCommitted)} <span class="muted small">(base ${lakh(r.baseCommitted)} + EPR ${lakh(r.eprSavCommitted)})</span>`)}
           ${kv('Realised saving', `${lakh(r.totalRealised)} <span class="muted small">(base ${lakh(r.baseRealised)} + EPR ${lakh(r.eprSavRealised)})</span>`)}
-          ${kv('Order value', r.price != null ? money(valueL(r, r.poQty)) : '–')}${kv('Pending realisation', lakh(r.pendingSaving))}${kv('Workbook row', 'RRBO Procurement, row ' + r.excelRow)}
+          ${kv('Order value', r.price != null ? money(valueL(r, r.poQty)) : '–')}${kv('Pending realisation', lakh(r.pendingSaving))}${kv('Workbook row', r.parts ? 'RRBO Procurement, rows ' + r.parts.map((p) => esc(p.id)).join(' + ') : 'RRBO Procurement, row ' + r.excelRow)}
         </dl>
         ${r.remark ? `<div class="remark"><b>Status / remarks:</b> ${esc(r.remark)}</div>` : ''}
         ${r.flags.length ? `<div class="remark bad"><b>Data issues to fix in the workbook:</b><ul style="margin:6px 0 0;padding-left:18px">${r.flags.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
