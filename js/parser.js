@@ -517,6 +517,11 @@
   function parse(arrayBuffer, fileName) {
     const wb = XLSX.read(arrayBuffer, { type: 'array', cellDates: false, cellFormula: false, cellHTML: false, cellStyles: false });
     const procurement = mergeSplitRows(parseProcurement(wb));
+    // One spelling per vendor: the most used, ties going to the capitalised one ("Ranjana Group" over "Ranjana group").
+    const names = new Map();
+    procurement.forEach((r) => { const m = names.get(r.supplierKey) || new Map(); m.set(r.supplier, (m.get(r.supplier) || 0) + 1); names.set(r.supplierKey, m); });
+    const caps = (n) => (n.match(/\b[A-Z]/g) || []).length;
+    procurement.forEach((r) => { r.supplier = [...names.get(r.supplierKey)].sort((a, b) => b[1] - a[1] || caps(b[0]) - caps(a[0]))[0][0]; });
     if (!procurement.length) throw new Error('The procurement journal has no entries.');
     const asOf = excelDate(findLabelValue(wb, 'AS-OF DATE')) || excelDate(findLabelValue(wb, 'As-of date')) || new Date();
     const deliveries = parseDeliveries(wb);

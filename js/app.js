@@ -716,7 +716,7 @@
     const m = state.model, all = posInScope(), sm = selMonth();
     const pm = sm ? addMonths(sm, -1) : null, pmL = pm ? MONTHS[new Date(pm).getUTCMonth()] : '';
     const raised = (mo) => all.filter((r) => !r.cancelled && (mo == null || r.month === mo));
-    const arrived = (mo) => all.filter((r) => r.received > 0 && r.arrivalDate && (mo == null || monthOf(r.arrivalDate) === mo));
+    const arrived = (mo) => all.filter((r) => r.received > 0 && (mo == null || (r.arrivalDate && monthOf(r.arrivalDate) === mo)));
     const cur = raised(sm), prev = pm ? raised(pm) : null;
     const arrCur = arrived(sm), arrPrev = pm ? arrived(pm) : null;
     const open = openPOs(all), overdue = open.filter((r) => r.overdue);
@@ -872,18 +872,21 @@
     return `<span class="steps" aria-label="PO released, dispatched ${fullySent ? 'yes' : r.dispatched ? 'partly' : 'no'}, delivered ${r.delivered ? 'yes' : 'no'}, EPR ${eprDone ? 'transferred' : eprPart ? 'partly transferred' : 'pending'}">
       ${dot(true, false, 'PO released')}${bar(fullySent || r.dispatched)}${dot(fullySent, !!r.dispatched, 'Dispatched')}${bar(r.delivered)}${dot(r.delivered, r.stage === 'Arrived – confirm delivery', 'Delivered')}${bar(eprDone)}${dot(eprDone, eprPart, 'EPR transferred')}</span>`;
   }
+  /** Small received / on-the-way / to-come bar for one PO. */
+  function miniFlow(r) {
+    if (r.cancelled) return '';
+    const recv = r.received || 0, transit = r.delivered ? 0 : Math.min(r.inTransit || 0, r.balance), rest = r.delivered ? 0 : Math.max(0, r.balance - transit);
+    return `<div class="bar3 thin" role="img" aria-label="${pct(recv, r.poQty)}% received">${[[recv, 1], [transit, 3], [rest, 2]].filter(([v]) => v > 0.01).map(([v, c]) => `<div style="flex:${v};background:var(--series-${c})"></div>`).join('')}</div>`;
+  }
   const PO_COLS = [
-    ['id', 'Entry / PO no.', (r) => `<b>${esc(r.id)}</b><div class="muted small nowrap">${esc(r.po)}</div>`],
-    ['supplier', 'Re-refiner', (r) => esc(r.supplier)],
-    ['plant', 'Plant', (r) => `${esc(r.plant)}<div class="muted small">Grade ${esc(r.grade) || '–'}</div>`],
+    ['id', 'PO', (r) => `<b>${esc(r.id)}</b>${r.flags.length ? ` <span class="flag" title="${esc(r.flags.join('\n'))}" aria-label="Data issue">⚑</span>` : ''}<div class="muted small nowrap">${esc(r.po) || '–'}</div>`],
+    ['supplier', 'Re-refiner → plant', (r) => `${esc(r.supplier)}<div class="muted small">${esc(r.plant)} · Grade ${esc(r.grade) || '–'}</div>`],
     ['poDate', 'PO date', (r) => `<span class="nowrap">${r.poDate ? fdate(r.poDate) : esc(r.poDateRaw) || '–'}</span>`],
-    ['poQty', 'PO qty (MT)', (r) => inr(r.poQty, 1), 'n'],
-    ['received', 'Received (MT)', (r) => (r.received ? inr(r.received, 2) : r.inTransit ? `<span class="muted">${inr(r.inTransit, 2)} sent</span>` : '–'), 'n'],
-    ['balance', 'Balance (MT)', (r) => (r.cancelled ? '–' : inr(r.balance, 1)), 'n'],
+    ['received', 'Received of ordered (MT)', (r) => r.cancelled ? '<span class="muted">cancelled</span>' : `<div class="qty-cell"><span><b>${inr(r.received || 0, 1)}</b> of ${inr(r.poQty, 1)}</span>${miniFlow(r)}<span class="muted small">${r.delivered ? (r.balance > 0.5 ? inr(r.balance, 1) + ' short, closed' : 'complete') : r.balance > 0.01 ? inr(r.balance, 1) + ' to come' : 'all in'}</span></div>`],
     ['expectedDate', 'Arrival', expCell],
-    ['eprCommitted', 'EPR transferred / committed (MT)', (r) => `${inr(Math.min(r.eprTransferred, r.eprCommitted), 0)} / ${inr(r.eprCommitted, 0)}`, 'n'],
-    ['totalCommitted', 'Saving committed / realised (₹ L)', (r) => `${inr(r.totalCommitted, 2)} / ${inr(r.totalRealised, 2)}<div>${pill(REAL_KIND[r.realisation], r.realisation)}</div>`, 'n'],
-    ['stage', 'Status', (r) => pill(STAGE_KIND[r.stage], r.stage) + (r.flags.length ? ` <span class="flag" title="${esc(r.flags.join('\n'))}" aria-label="Data issue">⚑</span>` : '') + `<div style="margin-top:4px">${stepsHtml(r)}</div>`],
+    ['stage', 'Status', (r) => pill(STAGE_KIND[r.stage], r.stage) + `<div style="margin-top:6px">${stepsHtml(r)}</div>`],
+    ['eprCommitted', 'EPR credits (MT)', (r) => r.eprCommitted ? `<div class="qty-cell"><span><b>${inr(Math.min(r.eprTransferred, r.eprCommitted), 0)}</b> of ${inr(r.eprCommitted, 0)}</span><div class="meter thin"><span style="width:${pct(Math.min(r.eprTransferred, r.eprCommitted), r.eprCommitted)}%"></span></div></div>` : '–'],
+    ['totalCommitted', 'Saving (₹ L)', (r) => `<b>${inr(r.totalCommitted, 2)}</b><div class="small ${r.realisation === 'Realised' ? 'good-txt' : 'muted'}">${r.totalRealised > 0.005 ? inr(r.totalRealised, 2) + ' realised' : r.cancelled ? 'cancelled' : 'not realised yet'}</div>`, 'n'],
   ];
 
   /** "2 tankers: 35 MT 12-Dec ✓ · 35 MT 19-Dec" when a PO is split, or has dated tankers. */
@@ -933,8 +936,8 @@
     });
     state.poRows = rows;
     const act = scoped.filter((r) => !r.cancelled);
-    const recv = sum(act, (r) => r.received), transit = sum(act.filter((r) => !r.delivered), (r) => r.inTransit);
-    const ordered = sum(act, (r) => r.poQty), notSent = Math.max(0, ordered - recv - transit);
+    const fl = flowOf(scoped);
+    const recv = fl.recv, transit = fl.transit, ordered = fl.ordered, notSent = fl.rest;
     const scopeName = scope === 'month' ? 'POs raised in ' + fmonth(sm) : scope === 'before' ? 'POs raised before ' + fmonth(sm) : 'all POs';
     const chip = (val, label, n, key) => `<button class="chip" data-${key}="${esc(val)}" aria-pressed="${(key === 'stage' ? ps.stage : scope) === val}">${esc(label)}${n != null ? `<b>${n}</b>` : ''}</button>`;
 
@@ -947,13 +950,13 @@
           <div class="note">${act.length} active PO${act.length === 1 ? '' : 's'} · ${lakh(sum(act, (r) => r.totalCommitted))} saving committed, ${lakh(sum(act, (r) => r.totalRealised))} realised</div>
         </div>
         <div>
-          <div class="splitbar" role="img" aria-label="Received ${pct(recv, ordered)}%, dispatched ${pct(transit, ordered)}%, not yet dispatched ${pct(notSent, ordered)}%">
-            <div style="flex:${recv};background:var(--series-1)"></div><div style="flex:${transit};background:var(--series-3)"></div><div style="flex:${notSent};background:var(--series-2)"></div>
+          <div class="splitbar" role="img" aria-label="Delivered ${pct(recv, ordered)}%, in transit ${pct(transit, ordered)}%, pending ${pct(notSent, ordered)}%">
+            ${[[recv, 1], [transit, 3], [notSent, 2]].filter(([v]) => v > 0.01).map(([v, c]) => `<div style="flex:${v};background:var(--series-${c})"></div>`).join('')}
           </div>
           <div class="split-legend">
-            <div class="item"><i class="swatch" style="background:var(--series-1)"></i><div><div class="v">${mt(recv, 1)} received</div><div class="s">${pct(recv, ordered)}% · Delivered = Yes</div></div></div>
-            <div class="item"><i class="swatch" style="background:var(--series-3)"></i><div><div class="v">${mt(transit, 1)} dispatched</div><div class="s">${pct(transit, ordered)}% · sent, delivery not confirmed</div></div></div>
-            <div class="item"><i class="swatch" style="background:var(--series-2)"></i><div><div class="v">${mt(notSent, 1)} not dispatched</div><div class="s">${pct(notSent, ordered)}% · still with re-refiners</div></div></div>
+            <div class="item"><i class="swatch" style="background:var(--series-1)"></i><div><div class="v">${mt(recv, 1)} delivered</div><div class="s">${pct(recv, ordered)}% of ordered</div></div></div>
+            <div class="item"><i class="swatch" style="background:var(--series-3)"></i><div><div class="v">${mt(transit, 1)} in transit</div><div class="s">${transit > 0.01 ? pct(transit, ordered) + '% · on the road' : 'nothing on the road'}</div></div></div>
+            <div class="item"><i class="swatch" style="background:var(--series-2)"></i><div><div class="v">${mt(notSent, 1)} pending</div><div class="s">${pct(notSent, ordered)}% · not dispatched yet${fl.short > 0.5 ? ` · ${inr(fl.short, 1)} MT short-closed` : ''}</div></div></div>
           </div>
         </div>
       </div>
@@ -973,8 +976,8 @@
       <div class="table-wrap po-table"><table>
         <thead><tr>${PO_COLS.map(([k, l, , c]) => `<th class="sortable ${c || ''}" data-sort="${k}">${esc(l)} <span class="arrow">${ps.sort === k ? (ps.dir > 0 ? '▲' : '▼') : ''}</span></th>`).join('')}</tr></thead>
         <tbody>${rows.map((r) => `<tr class="clickable" data-id="${esc(r.id)}" tabindex="0">${PO_COLS.map(([, , f, c]) => `<td class="${c || ''}">${f(r)}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${PO_COLS.length}" class="muted">No POs match the current selection.</td></tr>`}</tbody>
-        <tfoot><tr><td colspan="4">Total (${rows.length} PO${rows.length === 1 ? '' : 's'})</td><td class="n">${inr(sum(rows, (r) => r.poQty), 1)}</td><td class="n">${inr(sum(rows, (r) => r.received), 2)}</td><td class="n">${inr(sum(rows, (r) => r.balance), 1)}</td><td></td>
-          <td class="n">${inr(sum(rows, (r) => Math.min(r.eprTransferred, r.eprCommitted)), 0)} / ${inr(sum(rows, (r) => r.eprCommitted), 0)}</td><td class="n">${inr(sum(rows, (r) => r.totalCommitted), 2)} / ${inr(sum(rows, (r) => r.totalRealised), 2)}</td><td></td></tr></tfoot>
+        <tfoot><tr><td colspan="3">Total (${rows.length} PO${rows.length === 1 ? '' : 's'})</td><td><b>${inr(sum(rows, (r) => r.received), 1)}</b> of ${inr(sum(rows, (r) => r.poQty), 1)}</td><td></td><td></td>
+          <td><b>${inr(sum(rows, (r) => Math.min(r.eprTransferred, r.eprCommitted)), 0)}</b> of ${inr(sum(rows, (r) => r.eprCommitted), 0)}</td><td class="n">${inr(sum(rows, (r) => r.totalCommitted), 2)}<div class="small muted">${inr(sum(rows, (r) => r.totalRealised), 2)} realised</div></td></tr></tfoot>
       </table></div>
       <p class="muted small">Arrival: for delivered POs, the arrival date from the Plant Stock sheet. For open POs, the workbook's <i>Expected Delivery Date</i> column if it has one, otherwise an estimate: PO date plus the re-refiner's average delivery time so far (${m.overallLead != null ? 'all-PO average ' + Math.round(m.overallLead) + ' days' : '30 days if there is no history'}). Progress dots: PO released → dispatched → delivered → EPR transferred. Select a row for details. ⚑ marks a data issue.</p>
 
@@ -1021,11 +1024,12 @@
       };
     }).sort((a, b) => b.ordered - a.ordered);
     if (!list.length) return '<p class="muted">No POs in this selection.</p>';
-    return `<div class="table-wrap section"><table><thead><tr><th>Re-refiner</th><th class="n">POs</th><th class="n">Ordered (MT)</th><th class="n">Received (MT)</th><th class="n">Still to come (MT)</th>
-      <th class="n">Delivered vs PO qty</th><th class="n">Avg days PO → arrival</th><th class="n">Past expected date</th><th class="n">Avg price (₹/kg)</th><th class="n">Avg saving vs virgin (₹/kg)</th><th class="n">EPR transferred</th></tr></thead>
-      <tbody>${list.map((o) => `<tr><td>${esc(o.name)}</td><td class="n">${o.n}</td><td class="n">${inr(o.ordered, 1)}</td><td class="n">${inr(o.received, 1)}</td><td class="n">${inr(o.open, 1)}</td>
-        <td class="n">${o.fill == null ? '–' : inr(o.fill * 100, 0) + '%'}</td><td class="n">${o.lead == null ? '–' : inr(o.lead, 0)}</td><td class="n">${o.overdue ? `<b class="overdue">${o.overdue}</b>` : '0'}</td>
-        <td class="n">${o.price == null ? '–' : inr(o.price, 2)}</td><td class="n">${o.delta == null ? '–' : inr(o.delta, 2)}</td><td class="n">${o.eprC ? pct(o.eprT, o.eprC) + '%' : '–'}</td></tr>`).join('')}</tbody></table></div>
+    const flow = (o) => `<div class="bar3 thin">${[[o.received, 1], [o.open, 2]].filter(([v]) => v > 0.01).map(([v, c]) => `<div style="flex:${v};background:var(--series-${c})"></div>`).join('')}</div>`;
+    return `<div class="table-wrap section score-table"><table><thead><tr><th>Re-refiner</th><th class="n">POs</th><th>Received of ordered (MT)</th><th class="n">To come</th>
+      <th class="n" title="Received ÷ PO quantity, delivered POs only">Fill rate</th><th class="n" title="Average days from PO to arrival">Days to arrive</th><th class="n" title="Open POs past their expected date">Late</th><th class="n" title="Average RRBO price, weighted by quantity">Price ₹/kg</th><th class="n" title="Average saving against virgin base oil">Saving ₹/kg</th><th>EPR transferred</th></tr></thead>
+      <tbody>${list.map((o) => `<tr><td><b>${esc(o.name)}</b></td><td class="n">${o.n}</td><td><div class="qty-cell"><span><b>${inr(o.received, 1)}</b> of ${inr(o.ordered, 1)}</span>${flow(o)}</div></td><td class="n">${o.open > 0.01 ? inr(o.open, 1) : '–'}</td>
+        <td class="n">${o.fill == null ? '–' : `<span class="${o.fill < 0.95 ? 'warn-txt' : ''}">${inr(o.fill * 100, 0)}%</span>`}</td><td class="n">${o.lead == null ? '–' : inr(o.lead, 0)}</td><td class="n">${o.overdue ? `<b class="overdue">${o.overdue}</b>` : '<span class="muted">0</span>'}</td>
+        <td class="n">${o.price == null ? '–' : inr(o.price, 2)}</td><td class="n">${o.delta == null ? '–' : inr(o.delta, 2)}</td><td>${o.eprC ? `<div class="qty-cell"><span>${pct(o.eprT, o.eprC)}%</span><div class="meter thin"><span style="width:${pct(o.eprT, o.eprC)}%"></span></div></div>` : '–'}</td></tr>`).join('')}</tbody></table></div>
       <p class="muted small">Delivered vs PO qty covers delivered POs only. Price and saving are weighted by PO quantity.</p>`;
   }
 
@@ -1102,10 +1106,11 @@
             <div><dt>Usage run-rate</dt><dd>${mt(rr.perMonth, 1)} / month <span class="muted small">(${rr.months.length ? 'avg of ' + rr.months.slice().reverse().map(fmonth).join(', ') : 'no blends logged'})</span></dd></div>
           </dl>${capMeter(p)}
         </div>
-        ${chartCard(id, 'Projected stock, next 8 weeks', `Stock at the end of each week if open POs arrive on their expected dates and use continues at ${mt(rr.perMonth, 1)} a month. POs already past their expected date are counted in the first week.`, pr.weeks.map((w) => 'w/c ' + fshort(w.from)), [
-          { label: 'Projected stock', color: '--series-1', data: pr.weeks.map((w) => w.end) },
-          { label: 'Tank capacity', color: '--critical', data: pr.weeks.map(() => p.capacity), line: true, dash: true },
-        ], {})}
+        ${chartCard(id, 'Projected stock, next 8 weeks', `Red is stock that will not fit in the ${mt(p.capacity, 0)} tank. Stock at the end of each week if open POs arrive on their expected dates and use continues at ${mt(rr.perMonth, 1)} a month. POs already past their expected date are counted in the first week.`, pr.weeks.map((w) => 'w/c ' + fshort(w.from)), [
+          { label: 'Fits in the tank', color: '--series-1', data: pr.weeks.map((w) => Math.max(0, Math.min(w.end, p.capacity))) },
+          { label: 'Over tank capacity', color: '--critical', data: pr.weeks.map((w) => Math.max(0, w.end - p.capacity)) },
+          { label: 'Tank capacity', color: '--text-primary', data: pr.weeks.map(() => p.capacity), line: true, dash: true },
+        ], { stacked: true })}
       </div>
       <h3 class="sub-title">Expected arrivals at ${esc(p.plant)}, tanker by tanker</h3>
       <div class="table-wrap section"><table><thead><tr><th>Expected arrival</th><th>Tanker</th><th>Vendor</th><th>Status</th><th class="n">Quantity (MT)</th><th class="n">Stock after arrival (MT)</th><th>Fits in tank?</th></tr></thead>
@@ -1213,9 +1218,19 @@
       </div>
 
       <h2 class="section-title">Pickups <small>${esc(monthLabel())} · where, from whom, how much</small></h2>
-      <div class="table-wrap section"><table><thead><tr><th>ID</th><th>Date</th><th>From (source)</th><th>State</th><th>Re-refiner</th><th class="n">Barrels</th><th class="n">Used oil (MT)</th><th class="n">EPR exp. (MT)</th><th class="n">All-in ₹/L</th><th>Status</th><th>Next action</th></tr></thead>
-      <tbody>${c.map((x) => `<tr><td class="nowrap">${esc(x.id)}</td><td class="nowrap">${x.date ? fdate(x.date) : `<span class="muted">${x.month ? fmonth(x.month) : '–'}</span>`}</td><td>${esc(x.source)}</td><td>${esc(x.state) || '–'}</td><td>${esc(x.refiner)}</td><td class="n">${x.barrels == null ? '–' : inr(x.barrels, 0)}</td><td class="n">${inr(x.usedOilMT, 2)}</td><td class="n">${inr(x.eprExpected, 2)}</td><td class="n">${x.allInPerL ? inr(x.allInPerL, 1) : '–'}</td><td>${pill(/pending|production/i.test(x.stage) ? 'warning' : /complete|closed|delivered/i.test(x.stage) ? 'good' : 'neutral', x.stage || '–')}</td><td class="wrap-cell small">${esc(x.nextAction)}</td></tr>`).join('') || `<tr><td colspan="11" class="muted">No collections in ${esc(monthLabel())}.</td></tr>`}</tbody>
-      <tfoot><tr><td colspan="5">Total</td><td class="n">${barrels.length ? inr(sum(barrels, (x) => x.barrels), 0) : '–'}</td><td class="n">${inr(sum(c, (x) => x.usedOilMT), 2)}</td><td class="n">${inr(sum(c, (x) => x.eprExpected), 2)}</td><td class="n">${avgPerL ? inr(avgPerL, 1) : '–'}</td><td colspan="2"></td></tr></tfoot></table></div>
+      ${(() => {
+        const stg = (x) => { const t = x.stage || '–'; const [head, ...rest] = t.split(/\s+[—–-]\s+/); return { head, rest: rest.join(' – '), kind: /pending|production/i.test(t) ? 'warning' : /complete|closed|delivered/i.test(t) ? 'good' : 'neutral' }; };
+        const maxQ = Math.max(1, ...c.map((x) => x.usedOilMT || 0));
+        const when = (x) => (x.date ? fdate(x.date) : `<span class="muted">${x.month ? fmonth(x.month) : '–'}</span>`);
+        const table = `<div class="table-wrap section pk-table"><table><thead><tr><th>Pickup</th><th>From</th><th>Re-refiner</th><th class="n">Barrels</th><th>Used oil (MT)</th><th class="n">EPR exp. (MT)</th><th class="n">All-in ₹/L</th><th>Status</th><th>Next action</th></tr></thead>
+      <tbody>${c.map((x) => { const st = stg(x); return `<tr><td class="nowrap"><b>${esc(x.id)}</b><div class="muted small">${when(x)}</div></td><td>${esc(x.source)}${x.state ? `<div class="muted small">${esc(x.state)}</div>` : ''}</td><td>${esc(x.refiner)}</td><td class="n">${x.barrels == null ? '–' : inr(x.barrels, 0)}</td><td><div class="qty-cell"><span><b>${inr(x.usedOilMT, 2)}</b></span><div class="meter thin"><span style="width:${((x.usedOilMT || 0) / maxQ) * 100}%"></span></div></div></td><td class="n">${inr(x.eprExpected, 2)}</td><td class="n">${x.allInPerL ? inr(x.allInPerL, 1) : '–'}</td><td>${pill(st.kind, st.head)}${st.rest ? `<div class="muted small" style="margin-top:3px">${esc(st.rest)}</div>` : ''}</td><td class="small"><div class="clamp2" title="${esc(x.nextAction)}">${esc(x.nextAction) || '–'}</div></td></tr>`; }).join('') || `<tr><td colspan="9" class="muted">No collections in ${esc(monthLabel())}.</td></tr>`}</tbody>
+      <tfoot><tr><td colspan="3">Total (${c.length} pickups)</td><td class="n">${inr(sum(c, (x) => x.barrels || 0), 0)}</td><td><b>${inr(sum(c, (x) => x.usedOilMT || 0), 2)}</b></td><td class="n">${inr(sum(c, (x) => x.eprExpected || 0), 2)}</td><td></td><td></td><td></td></tr></tfoot></table></div>`;
+        const cards = `<div class="pk-cards section">${c.map((x) => { const st = stg(x); return `<details class="pk-card"><summary><div class="pk-top"><b>${esc(x.id)}</b><span class="muted small">${when(x)}</span>${pill(st.kind, st.head)}</div>
+          <div class="pk-mid"><span>${esc(x.source)}</span><b>${inr(x.usedOilMT, 2)} MT</b></div><div class="meter thin"><span style="width:${((x.usedOilMT || 0) / maxQ) * 100}%"></span></div>
+          <div class="muted small">→ ${esc(x.refiner)}${x.state ? ' · ' + esc(x.state) : ''}${x.barrels != null ? ' · ' + inr(x.barrels, 0) + ' barrels' : ''}</div></summary>
+          <dl class="kv"><div><dt>EPR expected</dt><dd>${inr(x.eprExpected, 2)} MT</dd></div><div><dt>All-in cost</dt><dd>${x.allInPerL ? '₹' + inr(x.allInPerL, 1) + '/L' : '–'}</dd></div>${st.rest ? `<div><dt>Status</dt><dd>${esc(st.rest)}</dd></div>` : ''}${x.nextAction ? `<div><dt>Next action</dt><dd>${esc(x.nextAction)}</dd></div>` : ''}</dl></details>`; }).join('') || `<p class="muted">No collections in ${esc(monthLabel())}.</p>`}</div>`;
+        return table + cards;
+      })()}
       <p class="muted small">Date is the actual collection date, or the collection month in grey where no date is entered.</p>
 
       <div class="grid g-2 section">
@@ -1332,8 +1347,11 @@
         <div class="eyebrow">EPR compliance · ${esc(range)}</div>
         <div class="big">${filed}<small>of ${N} years filed</small></div>
         <div class="line">${cur ? `<b>${esc(fyFull(cur.fy))}</b> is open: ${mt(cur.secured, 0)} of EPR credits secured${cur.liability ? ` against a ${mt(cur.liability, 0)} liability (<b>${pct(cur.secured, cur.liability)}%</b>)` : ' so far'}, ${cur.daysLeft} days to the year end.` : 'No EPR year is open right now.'}</div>
-        <div class="track" role="img" aria-label="${filed} of ${N} years filed"><i style="width:${N ? (filed / N) * 100 : 0}%"></i></div>
-        <div class="legs"><div>${L && L.companyTotal ? 'OEM liability' : 'Liability'}, ${yrWord(N)}<b>${total ? mt(total, 0) : N && ys.every((y) => y.liability != null) ? mt(sum(ys, (y) => y.liability), 0) : '–'}</b></div><div>Filed so far<b>${filedKnown && filed ? mt(sum(ys.filter((y) => y.kind === 'filed'), (y) => y.fulfilled), 0) : filed ? yrWord(filed) : '–'}</b></div></div>
+        ${(() => { const tl = total || (N && ys.every((y) => y.liability != null) ? sum(ys, (y) => y.liability) : 0);
+          const fm = filedKnown ? sum(ys.filter((y) => y.kind === 'filed'), (y) => y.fulfilled || 0) : 0;
+          const w = tl && fm ? Math.max(1, (fm / tl) * 100) : N ? (filed / N) * 100 : 0;
+          return `<div class="track" role="img" aria-label="${tl && fm ? pct(fm, tl) + '% of the liability covered by certificates filed' : filed + ' of ' + N + ' years filed'}"><i style="width:${w}%"></i></div>`; })()}
+        <div class="legs"><div>${L && L.companyTotal ? 'OEM liability' : 'Liability'}, ${yrWord(N)}<b>${total ? mt(total, 0) : N && ys.every((y) => y.liability != null) ? mt(sum(ys, (y) => y.liability), 0) : '–'}</b></div><div>Certificates filed so far<b>${filedKnown && filed ? mt(sum(ys.filter((y) => y.kind === 'filed'), (y) => y.fulfilled), 0) : filed ? yrWord(filed) : '–'}</b></div></div>
       </div>
 
       <div class="section">
@@ -1438,7 +1456,7 @@
 
   /** On phones, wide tables turn into one card per row; each cell is labelled from its column heading. */
   function stackTables(el) {
-    el.querySelectorAll('.table-wrap:not(.po-table) > table').forEach((t) => {
+    el.querySelectorAll('.table-wrap:not(.po-table):not(.pk-table) > table').forEach((t) => {
       const heads = [...t.querySelectorAll('thead th')].map((th) => th.textContent.replace(/[▲▼]/g, '').trim());
       if (heads.length < 5) return;
       t.classList.add('stack'); t.parentElement.classList.add('stackable');

@@ -675,3 +675,37 @@ ol.timeline li b { color: var(--text-primary); }
 /* On the navy hero, "delivered" needs a light colour to show up */
 .pulse.orders { --series-1: #5EE6A8; }
 .pulse.orders .bar3 { background: rgba(255,255,255,.14); }
+
+/* Compact cells: value + mini bar */
+.qty-cell { display: flex; flex-direction: column; gap: 4px; min-width: 110px; }
+.qty-cell > span { white-space: nowrap; }
+.bar3.thin { height: 6px; gap: 1px; }
+.meter.thin { height: 5px; margin-top: 0; }
+.good-txt { color: var(--good-fg); font-weight: 600; }
+.warn-txt { color: var(--warning-fg); font-weight: 600; }
+/* PO progress steps: .bar is also the toolbar class, so reset its padding/layout here */
+.steps .bar { padding: 0; margin: 0; display: block; max-width: none; flex: none; }
+/* Savings: KPI tiles beside the hero sit 2 x 2 and share its height evenly */
+@media (min-width: 1200px) { .home-top .g-kpi { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.home-top .g-kpi { grid-auto-rows: 1fr; }
+.home-top .g-kpi > * { display: flex; flex-direction: column; justify-content: center; }
+
+/* Pickups: table on desktop, compact tap-to-expand cards on phone */
+.pk-table { display: none; }
+.pk-cards { display: grid; gap: 8px; }
+.pk-card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 14px; padding: 10px 12px; }
+.pk-card summary { list-style: none; cursor: pointer; display: grid; gap: 5px; }
+.pk-card summary::-webkit-details-marker { display: none; }
+.pk-top { display: flex; align-items: center; gap: 8px; }
+.pk-top .status { margin-left: auto; }
+.pk-mid { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; }
+.pk-mid span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pk-card .kv { margin-top: 10px; }
+.clamp2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; max-width: 260px; }
+@media (min-width: 720px) { .pk-table { display: block; } .pk-cards { display: none; } }
+@media print { .pk-table { display: block; } .pk-cards { display: none; } .clamp2 { -webkit-line-clamp: unset; } }
+.pk-cards > .pk-card, .pk-card summary, .pk-top, .pk-mid { min-width: 0; }
+.pk-card { overflow: hidden; }
+.pk-top .status { flex-shrink: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pk-mid b { flex-shrink: 0; }
+.pk-card summary > .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
