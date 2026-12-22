@@ -402,40 +402,49 @@
     return { weeks, perWeek };
   }
 
+  /** Things to act on, most urgent first. Each: { k: severity, title, value, ids: [PO ids], note, go }. */
   function attentionItems(rows) {
     const m = state.model, items = [];
+    const add = (k, title, value, opt) => items.push(Object.assign({ k, title, value, ids: [], note: '', go: '' }, opt || {}));
+    const idsOf = (l) => l.map((r) => r.id);
     m.stock.plants.filter(inPlant).forEach((p) => {
-      if (p.stock > p.capacity) items.push(['critical', `<b>${esc(p.plant)}</b>: current stock ${mt(p.stock)} is above tank capacity of ${mt(p.capacity)}.`, 'plant']);
       const first = projection(p).weeks.find((w) => w.over);
-      if (first) items.push(['critical', `<b>${esc(p.plant)}</b>: on expected arrival dates, stock goes over the ${mt(p.capacity, 0)} tank capacity in the week of <b>${fshort(first.from)}</b> (about ${mt(first.end, 0)}). Stagger deliveries or arrange extra storage.`, 'plant']);
-      else if (p.projected > p.capacity) items.push(['serious', `<b>${esc(p.plant)}</b>: open POs of ${mt(p.pipeline, 0)} are more than the free tank space (${mt(Math.max(0, p.capacity - p.stock), 0)}).`, 'plant']);
+      if (p.stock > p.capacity) add('critical', `${esc(p.plant)} tank is over capacity now`, `${mt(p.stock, 0)} in ${mt(p.capacity, 0)}`, { note: 'Check the stock figure or blend log; the tank cannot hold this.', go: 'plant' });
+      if (first) add('critical', `${esc(p.plant)} will overflow from w/c ${fshort(first.from)}`, `~${mt(Math.max(0, first.end - p.capacity), 0)} over`, { note: 'On expected arrival dates. Stagger deliveries or arrange extra storage.', go: 'plant' });
+      else if (p.projected > p.capacity) add('serious', `${esc(p.plant)}: open POs exceed free tank space`, `${mt(p.pipeline, 0)} vs ${mt(Math.max(0, p.capacity - p.stock), 0)} free`, { go: 'plant' });
     });
     const overdue = rows.filter((r) => r.overdue);
-    if (overdue.length) items.push(['serious', `<b>${overdue.length} open PO${overdue.length > 1 ? 's are' : ' is'} past ${overdue.length > 1 ? 'their' : 'its'} expected arrival date</b> (${overdue.map((r) => esc(r.id)).join(', ')}): ${mt(sum(overdue, (r) => r.balance), 0)} still to come.`, 'sourcing|overdue|all']);
+    if (overdue.length) add('serious', `${overdue.length} PO${overdue.length > 1 ? 's' : ''} past expected arrival`, mt(sum(overdue, (r) => r.balance), 0) + ' to come', { ids: idsOf(overdue), go: 'sourcing|overdue|all' });
     const stale = rows.filter((r) => r.stage === 'Awaiting dispatch' && r.poDate && daysBetween(r.poDate, m.asOf) > AGE_ALERT_DAYS);
-    if (stale.length) items.push(['serious', `<b>${stale.length} PO${stale.length > 1 ? 's' : ''}</b> not dispatched more than ${AGE_ALERT_DAYS} days after release (${stale.map((r) => esc(r.id)).join(', ')}): ${mt(sum(stale, (r) => r.poQty), 0)}.`, 'sourcing|Awaiting dispatch|all']);
+    if (stale.length) add('serious', `${stale.length} PO${stale.length > 1 ? 's' : ''} not dispatched after ${AGE_ALERT_DAYS}+ days`, mt(sum(stale, (r) => r.poQty), 0), { ids: idsOf(stale), go: 'sourcing|Awaiting dispatch|all' });
     const active = rows.filter((r) => !r.cancelled);
     const knownRates = m.procurement.filter((r) => r.eprRate);
     const avgRate = knownRates.length ? sum(knownRates, (r) => r.eprRate) / knownRates.length : 8;
     const missingRate = active.filter((r) => r.eprCommitted > 0 && !r.eprRate);
-    if (missingRate.length) {
-      const est = sum(missingRate, (r) => r.eprCommitted) * avgRate / 100;
-      items.push(['serious', `<b>${missingRate.length} PO${missingRate.length > 1 ? 's' : ''}</b> carry ${mt(sum(missingRate, (r) => r.eprCommitted), 0)} of EPR credits but no EPR rate, so their EPR saving shows as ₹0. At ₹${inr(avgRate, 0)}/kg, committed savings are understated by about <b>${lakh(est)}</b>.`, 'checks']);
-    }
+    if (missingRate.length) add('serious', `EPR rate missing on ${missingRate.length} PO${missingRate.length > 1 ? 's' : ''}`, '~' + lakh(sum(missingRate, (r) => r.eprCommitted) * avgRate / 100) + ' understated', { ids: idsOf(missingRate), note: `Their EPR saving shows as ₹0 (at ₹${inr(avgRate, 0)}/kg).`, go: 'checks' });
     const eprPend = rows.filter((r) => r.stage === 'Delivered – EPR pending');
-    if (eprPend.length) items.push(['warning', `<b>${eprPend.length} delivered PO${eprPend.length > 1 ? 's' : ''}</b> still await EPR credit transfer: ${mt(sum(eprPend, (r) => r.eprPending))} (${eprPend.map((r) => esc(r.id)).join(', ')}).`, 'sourcing|Delivered – EPR pending|all']);
+    if (eprPend.length) add('warning', `EPR credits awaited on ${eprPend.length} delivered PO${eprPend.length > 1 ? 's' : ''}`, mt(sum(eprPend, (r) => r.eprPending), 0), { ids: idsOf(eprPend), go: 'sourcing|Delivered – EPR pending|all' });
     const confirm = rows.filter((r) => r.stage === 'Arrived – confirm delivery');
-    if (confirm.length) items.push(['warning', `<b>${confirm.length} PO${confirm.length > 1 ? 's' : ''}</b> have an arrival date but are not marked Delivered (${confirm.map((r) => esc(r.id)).join(', ')}), so the stock is not counted at the plant yet.`, 'sourcing|Arrived – confirm delivery|all']);
+    if (confirm.length) add('warning', `Mark Delivered? = Yes on ${confirm.length} arrived PO${confirm.length > 1 ? 's' : ''}`, mt(sum(confirm, (r) => r.received), 0), { ids: idsOf(confirm), note: 'Until then the stock is not counted at the plant.', go: 'sourcing|Arrived – confirm delivery|all' });
     const lastBlend = m.stock.usage.filter(inPlant).reduce((a, u) => (!a || u.date > a ? u.date : a), null);
-    if (lastBlend && daysBetween(lastBlend, m.asOf) > 14) items.push(['warning', `No blends logged${state.filters.plant ? ' at ' + esc(state.filters.plant) : ''} since <b>${fdate(lastBlend)}</b> (${daysBetween(lastBlend, m.asOf)} days before the as-of date). Plant stock is overstated until the blend log is brought up to date.`, 'consumption']);
+    if (lastBlend && daysBetween(lastBlend, m.asOf) > 14) add('warning', `No blends logged${state.filters.plant ? ' at ' + esc(state.filters.plant) : ''} since ${fshort(lastBlend)}`, daysBetween(lastBlend, m.asOf) + ' days', { note: 'Plant stock is overstated until the blend log is brought up to date.', go: 'consumption' });
     const review = m.checks.filter((c) => c.status !== 'PASS');
-    if (review.length) items.push(['info', `<b>${review.length} of ${m.checks.length}</b> workbook model checks need review.`, 'checks']);
-    if (!items.length) items.push(['good', 'Nothing needs attention for the current selection.', '']);
+    if (review.length) add('info', 'Workbook checks need review', `${review.length} of ${m.checks.length}`, { go: 'checks' });
     return items;
   }
-  const SEV = { critical: 'Critical', serious: 'Action', warning: 'Follow up', info: 'Info', good: 'All clear' };
-  const attentionList = (items) => `<ul class="attention">${items.map(([k, t, g]) => `<li><span class="sev ${k}" aria-hidden="true"></span><span class="txt"><span class="sev-label ${k}">${SEV[k]}</span>${t}${g ? ` <a href="#" class="go no-print" data-goto="${esc(g)}">View</a>` : ''}</span></li>`).join('')}</ul>`;
-
+  const SEV = { critical: 'Critical', serious: 'Act now', warning: 'Follow up', info: 'Info', good: 'All clear' };
+  function attentionList(items) {
+    if (!items.length) return `<p class="att-clear">${pill('good', 'All clear')} Nothing needs attention for this selection.</p>`;
+    const counts = ['critical', 'serious', 'warning', 'info'].map((k) => [k, items.filter((i) => i.k === k).length]).filter(([, n]) => n);
+    return `<div class="att-sum">${counts.map(([k, n]) => `<span class="att-n ${k}"><b>${n}</b> ${SEV[k].toLowerCase()}</span>`).join('')}</div>
+      <ul class="att">${items.map((i) => `<li class="${i.k}">
+        <span class="sev ${i.k}" aria-hidden="true"></span>
+        <div class="att-main"><div class="att-head"><span class="att-title">${i.title}</span><span class="att-val">${i.value}</span></div>
+          ${i.ids.length ? `<div class="att-ids">${i.ids.slice(0, 8).map((id) => `<button type="button" class="po-chip" data-id="${esc(id)}">${esc(id)}</button>`).join('')}${i.ids.length > 8 ? `<span class="muted small">+${i.ids.length - 8} more</span>` : ''}</div>` : ''}
+          ${i.note ? `<div class="att-note">${i.note}</div>` : ''}</div>
+        ${i.go ? `<a href="#" class="att-go no-print" data-goto="${esc(i.go)}" aria-label="View"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>` : '<span></span>'}
+      </li>`).join('')}</ul>`;
+  }
 
   // ---------- savings by month + insights (Home) ----------
   /** Committed and realised savings per PO month, for non-cancelled POs in the plant / re-refiner selection. */
@@ -547,6 +556,35 @@
   const flowBar = (f, label) => `<div class="bar3 big" role="img" aria-label="${esc(label || '')} ${pct(f.recv, f.ordered)}% arrived, ${pct(f.transit, f.ordered)}% on the way">
       ${[[f.recv, 1], [f.transit, 3], [f.rest, 2]].filter(([v]) => v > 0.01).map(([v, c]) => `<div style="flex:${v};background:var(--series-${c})"></div>`).join('')}</div>`;
 
+  /** Home "This week": late tankers, the next 7 days one column per day, and what arrived in the last 7 days. */
+  function weekStrip(scope) {
+    const m = state.model;
+    const d0 = Date.UTC(m.asOf.getUTCFullYear(), m.asOf.getUTCMonth(), m.asOf.getUTCDate());
+    const pend = pendingTankers(scope);
+    const late = pend.filter((t) => t.expected && +t.expected < d0).sort(byDate);
+    const days = Array.from({ length: 7 }, (_, i) => ({ t: d0 + i * DAY, list: pend.filter((x) => x.expected && +x.expected >= d0 + i * DAY && +x.expected < d0 + (i + 1) * DAY) }));
+    const due = days.flatMap((d) => d.list);
+    const recent = scope.filter((r) => !r.cancelled).flatMap((r) => r.tankers.filter((t) => t.arrived && t.actual && +t.actual > d0 - 7 * DAY && +t.actual <= d0));
+    const undated = pend.filter((t) => !t.expected);
+    const chip = (t, cls) => `<button type="button" class="wk-tk ${cls || ''}${t.estimated ? ' est' : ''}" data-id="${esc(t.po.id)}" title="${esc(t.po.id)} · ${esc(lotName(t))}${t.estimated ? ' · date estimated' : ''}"><b>${inr(t.qty, 0)} MT</b><span>${esc(t.po.supplier)}</span><small>${esc(t.po.id)} → ${esc(t.plant)}</small></button>`;
+    const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    return `<div class="card wk section">
+      <div class="wk-head"><h3>This week</h3>
+        <div class="wk-stats">
+          <span class="wk-s"><b>${due.length}</b> tanker${due.length === 1 ? '' : 's'} due · ${mt(sum(due, (t) => t.qty), 0)}</span>
+          <span class="wk-s ${late.length ? 'bad' : ''}"><b>${late.length}</b> late · ${mt(sum(late, (t) => t.qty), 0)}</span>
+          <span class="wk-s ${recent.length ? 'ok' : ''}"><b>${recent.length}</b> arrived in the last 7 days${recent.length ? ' · ' + mt(sum(recent, (t) => t.received || t.qty), 0) : ''}</span>
+          ${undated.length ? `<span class="wk-s"><b>${undated.length}</b> with no date</span>` : ''}
+        </div></div>
+      <div class="wk-grid">
+        <div class="wk-col late${late.length ? '' : ' empty'}"><div class="wk-d"><span>Late</span><b>${late.length || '–'}</b></div>${late.slice(0, 3).map((t) => chip(t, 'bad')).join('')}${late.length > 3 ? `<a href="#" class="wk-more" data-goto="sourcing|overdue|all">+${late.length - 3} more</a>` : ''}</div>
+        ${days.map((d, i) => { const dt = new Date(d.t); return `<div class="wk-col${i === 0 ? ' today' : ''}${d.list.length ? '' : ' empty'}"><div class="wk-d"><span>${i === 0 ? 'Today' : WD[dt.getUTCDay()]}</span><b>${dt.getUTCDate()}</b></div>${d.list.map((t) => chip(t)).join('')}</div>`; }).join('')}
+      </div>
+      ${!due.length ? '<p class="wk-none">Nothing is due in the next 7 days.</p>' : ''}
+      ${pend.some((t) => t.estimated) ? '<p class="hint" style="margin:8px 0 0">Dashed tankers have estimated dates. Tap one to see its PO.</p>' : ''}
+    </div>`;
+  }
+
   // ---------- 1. Home: this month's orders ----------
   function renderHome() {
     const m = state.model, cm = monthOf(m.asOf), lm = addMonths(cm, -1);
@@ -606,6 +644,7 @@
     ];
 
     root.innerHTML = `
+      ${weekStrip(scope)}
       <div class="home-top section">
         <div class="pulse orders">
           <div class="seg hero-seg no-print" role="group" aria-label="Which orders">
@@ -998,7 +1037,7 @@
     bindPoRows();
   }
   function bindPoRows() {
-    root.querySelectorAll('tr.clickable[data-id], .po-card[data-id], .arr-row[data-id]').forEach((tr) => {
+    root.querySelectorAll('tr.clickable[data-id], .po-card[data-id], .arr-row[data-id], .po-chip[data-id], .wk-tk[data-id]').forEach((tr) => {
       const open = () => showPO(state.model.procurement.find((r) => r.id === tr.dataset.id));
       tr.addEventListener('click', open);
       if (tr.tagName === 'TR') tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
