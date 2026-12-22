@@ -126,7 +126,7 @@
       else if (dispatched && dispatched > 0) stage = poQty && dispatched < poQty * 0.97 ? 'Partly dispatched' : 'In transit';
       else stage = 'Awaiting dispatch';
       const flags = [];
-      if (!cancelled && deliveredDate && !delivered) flags.push('Arrival date entered but "Delivered?" is not Yes');
+      if (!cancelled && deliveredDate && !delivered && (dispatched == null || dispatched >= poQty * 0.97)) flags.push('Arrival date entered but "Delivered?" is not Yes');
       if (!cancelled && deliveredFlag === 'yes' && !delivered) flags.push('"Delivered?" is Yes but no received quantity or date');
       if (!cancelled && !deliveredFlag) flags.push('"Delivered?" Yes / No not filled');
       if (eprC > 0 && !eprRate) flags.push('EPR rate blank – EPR saving shows as ₹0');
@@ -414,13 +414,34 @@
   function enrichProcurement(procurement, arrivals, asOf) {
     procurement.forEach((r) => {
       const a = arrivals.get(r.id);
-      r.arrivalDate = r.deliveredDate || (a && a.date) || null;
-      // Tanker rows (PO Deliveries tab) count as received once marked Arrived, even before "Delivered?" is ticked.
+      // A delivered date well before the PO date is a typo (e.g. 2016 for 2026): flag it and don't use it for timing.
+      const badDate = r.deliveredDate && r.poDate && r.deliveredDate < r.poDate - 30 * DAY;
+      if (badDate) r.flags.push(`Delivered date ${r.deliveredDate.toISOString().slice(0, 10)} is before the PO date – typo?`);
+      r.arrivalDate = (!badDate && r.deliveredDate) || (a && a.date) || null;
+      // Arrivals can be entered on either tab: tanker rows marked Arrived (PO Deliveries), or a received
+      // quantity with a delivered date on the PO row itself. Count whichever shows more.
       const tk = (r.tankers || []).filter((t) => !t.cancelled);
       const tRecv = tk.filter((t) => t.arrived).reduce((x, t) => x + (t.received || t.qty || 0), 0);
-      r.received = r.delivered ? (r.dispatched != null ? r.dispatched : r.poQty) : tRecv;
-      r.inTransit = r.delivered ? 0 : tk.length ? tk.filter((t) => !t.arrived && /transit|dispatch/i.test(t.status)).reduce((x, t) => x + t.qty, 0) : (r.dispatched || 0);
+      const jRecv = r.deliveredDate && r.dispatched > 0 ? r.dispatched : 0;
+      r.received = r.delivered ? (r.dispatched != null ? r.dispatched : r.poQty) : Math.max(tRecv, jRecv);
+      const tTransit = tk.filter((t) => !t.arrived && /transit|dispatch/i.test(t.status)).reduce((x, t) => x + t.qty, 0);
+      const jTransit = !r.deliveredDate && r.dispatched > 0 ? Math.max(0, r.dispatched - tRecv) : 0;
+      r.inTransit = r.delivered ? 0 : tk.length ? Math.max(tTransit, jTransit) : (r.dispatched || 0);
+      // The PO row shows more arrived than the tanker rows: add the difference as an arrived tanker and take it
+      // off the pending ones, so tanker lists and totals agree.
+      const extra = r.delivered ? 0 : jRecv - tRecv;
+      if (extra > 0.01 && r.tankers) {
+        let left = extra;
+        r.tankers.filter((t) => !t.arrived && !t.cancelled).forEach((t) => { const cut = Math.min(left, t.qty); t.qty = Math.round((t.qty - cut) * 100) / 100; left -= cut; });
+        r.tankers = r.tankers.filter((t) => t.arrived || t.cancelled || t.qty > 0.01);
+        r.tankers.unshift({ poId: r.id, lot: 'From PO row', qty: Math.round(extra * 100) / 100, received: extra, arrived: true, actual: badDate ? null : r.deliveredDate, status: 'Arrived', plant: r.plant, cancelled: false, po: r, fromJournal: true });
+      }
       r.balance = r.cancelled ? 0 : Math.max(0, r.poQty - r.received);
+      if (!r.delivered && !r.cancelled) {
+        if (r.received > 0.01 && r.balance > 0.5) r.stage = 'Part arrived';
+        else if (r.received > 0.01) r.stage = 'Arrived – confirm delivery';
+        else if (r.inTransit > 0.01) r.stage = r.inTransit < r.poQty * 0.97 ? 'Partly dispatched' : 'In transit';
+      }
       r.leadDays = r.arrivalDate && r.poDate ? Math.round((r.arrivalDate - r.poDate) / DAY) : null;
       r.realisation = r.cancelled ? 'Cancelled' : r.totalCommitted > 0 && r.totalRealised >= r.totalCommitted - 0.01 ? 'Realised'
         : r.totalRealised > 0.005 ? 'Partly realised' : 'Not yet realised';
