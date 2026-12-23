@@ -23,15 +23,36 @@ function sourceUrl(req) {
   return id ? { kind: 'google', url: `https://docs.google.com/spreadsheets/d/${encodeURIComponent(id)}/export?format=xlsx` } : { missing: 'SHEET_ID', status: 500 };
 }
 
+// OneDrive "Anyone" links redirect several times and set a cookie on the way; fetch keeps no cookies,
+// so follow redirects by hand and carry the cookies along.
+async function fetchWithCookies(url, maxHops = 10) {
+  const jar = new Map();
+  let r;
+  for (let i = 0; i < maxHops; i++) {
+    const cookie = [...jar].map(([k, v]) => k + '=' + v).join('; ');
+    r = await fetch(url, { redirect: 'manual', headers: Object.assign({ 'User-Agent': 'Mozilla/5.0 (tracker)' }, cookie ? { Cookie: cookie } : {}) });
+    const set = typeof r.headers.getSetCookie === 'function' ? r.headers.getSetCookie() : [];
+    set.forEach((c) => { const kv = c.split(';')[0]; const k = kv.indexOf('='); if (k > 0) jar.set(kv.slice(0, k).trim(), kv.slice(k + 1)); });
+    const loc = r.headers.get('location');
+    if (r.status >= 300 && r.status < 400 && loc) { url = new URL(loc, url).toString(); continue; }
+    break;
+  }
+  return { r, url, buf: Buffer.from(await r.arrayBuffer()) };
+}
+
 module.exports = async (req, res) => {
   const src = sourceUrl(req);
   if (src.missing) { res.status(src.status).json({ error: src.missing + ' is not set' }); return; }
   try {
     // An .xlsx is a zip: it starts with "PK". A sign-in page or error is HTML.
     const zip = (b) => b.length > 4 && b[0] === 0x50 && b[1] === 0x4b;
-    let r = await fetch(src.url, { redirect: 'follow' });
-    let buf = Buffer.from(await r.arrayBuffer());
-    if (!zip(buf) && src.alt) { r = await fetch(src.alt, { redirect: 'follow' }); buf = Buffer.from(await r.arrayBuffer()); }
+    let r, buf, finalUrl;
+    if (src.kind === 'sharepoint') {
+      ({ r, buf, url: finalUrl } = await fetchWithCookies(src.url));
+      if (!zip(buf) && src.alt) ({ r, buf, url: finalUrl } = await fetchWithCookies(src.alt));
+    } else {
+      r = await fetch(src.url, { redirect: 'follow' }); buf = Buffer.from(await r.arrayBuffer()); finalUrl = r.url;
+    }
     const type = r.headers.get('content-type') || '';
     const isZip = zip(buf);
     if (!r.ok || !isZip) {
@@ -39,7 +60,7 @@ module.exports = async (req, res) => {
         error: src.kind === 'sharepoint'
           ? 'OneDrive file not reachable. It must be shared as "Anyone with the link can view" (not only people in Gulf).'
           : 'Google Sheet not reachable. Is it shared as "anyone with the link can view"?',
-        status: r.status, contentType: type, finalHost: (() => { try { return new URL(r.url).host; } catch (e) { return ''; } })(),
+        status: r.status, contentType: type, finalHost: (() => { try { return new URL(finalUrl).host; } catch (e) { return ''; } })(), finalPath: (() => { try { return new URL(finalUrl).pathname.split('/').slice(0, 4).join('/'); } catch (e) { return ''; } })(),
       });
       return;
     }
