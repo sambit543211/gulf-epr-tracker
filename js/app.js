@@ -17,7 +17,7 @@
     oem: { years: 0 }, // 0 = all years in the liability period
     home: { mo: null }, // null = current month (as-of); 'all' = every open order
     vendors: { scope: 'all' },
-    live: null, // { at: Date } once the Google Sheet has loaded
+    live: null, // { at: Date, src: 'OneDrive' | 'Google Sheet' } once the live workbook has loaded
   };
   const LIVE_URL = 'api/sheet';
   const LIVE_EVERY = 5 * 60 * 1000;
@@ -82,13 +82,13 @@
   function setInfo(msg) {
     const m = state.model, el = $('#dataInfo');
     if (!m) { el.textContent = msg || 'Loading data…'; return; }
-    const src = state.source === 'live' ? `<span class="live-dot" aria-hidden="true"></span>Live from Google Sheet · ${hhmm(state.live.at)}`
+    const src = state.source === 'live' ? `<span class="live-dot" aria-hidden="true"></span>Live from ${esc(state.live.src)} · ${hhmm(state.live.at)}`
       : state.source === 'upload' ? 'Your upload, ' + esc(m.fileName) : 'Saved copy of the workbook';
     el.innerHTML = `As of ${fdate(m.asOf)} · ${src}${msg ? ' · <span class="info-warn">' + esc(msg) + '</span>' : ''}`;
-    el.title = state.source === 'live' ? 'Read from the Google Sheet. Edit the sheet and press refresh.' : m.fileName;
+    el.title = state.source === 'live' ? `Read from the ${state.live.src}. Edit it there and press refresh.${state.live.note ? ' ' + state.live.note : ''}` : m.fileName;
   }
 
-  /** Read the Google Sheet through the site's /api/sheet function. Keeps what is on screen if it fails. */
+  /** Read the live workbook (OneDrive or Google Sheet) through the site's /api/sheet function. Keeps what is on screen if it fails. */
   let liveBusy = false;
   async function loadLive(manual) {
     if (liveBusy || (state.source === 'upload' && !manual)) return;
@@ -98,12 +98,13 @@
       const r = await fetch(LIVE_URL + (manual ? '?t=' + Date.now() : ''), { cache: manual ? 'no-store' : 'default' });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
       const buf = await r.arrayBuffer();
-      state.live = { at: new Date() };
+      const srcName = r.headers.get('X-Source') === 'sharepoint' ? 'OneDrive' : 'Google Sheet';
+      state.live = { at: new Date(), src: srcName, note: r.headers.get('X-Source-Note') || '' };
       await loadOemSheet();
-      load(buf, 'Google Sheet', 'live');
+      load(buf, srcName, 'live');
     } catch (e) {
       console.warn('Live sheet not loaded', e);
-      if (state.model) setInfo(manual ? 'Google Sheet not reachable, showing saved copy' : '');
+      if (state.model) setInfo(manual ? 'Live workbook not reachable, showing saved copy' : '');
       else useFallback();
     } finally { liveBusy = false; btn.classList.remove('spin'); }
   }
@@ -123,7 +124,7 @@
       }
     } catch (e) { /* storage blocked */ }
     if (window.DEFAULT_WORKBOOK) load(b64ToBuf(window.DEFAULT_WORKBOOK.base64), window.DEFAULT_WORKBOOK.name, 'bundled');
-    else app.innerHTML = '<div class="error">No data. Check the Google Sheet link, or use “Update data (Excel)”.</div>';
+    else app.innerHTML = '<div class="error">No data. Check the live workbook link, or use “Update data (Excel)”.</div>';
   }
   function init() {
     const local = location.protocol === 'file:';
@@ -1296,7 +1297,7 @@
     const has = (k) => ys.some((y) => y[k] != null);
     if (!has('direct') && !has('oem') && !has('viaRrbo') && !has('bought')) {
       return `<div class="card note-card section"><h3>Liability and certificate figures awaited</h3>
-        <p class="small">Enter them in the <b>EPR Compliance</b> tab of the Google Sheet, one row per year: <i>Gulf Direct Liability</i> (own sales, non-OEM), <i>OEM Liability</i>, <i>Certificates via RRBO</i> and <i>Certificates Bought</i> (all MT). This page updates on the next refresh.</p></div>`;
+        <p class="small">Enter them in the <b>EPR Compliance</b> tab of the live workbook, one row per year: <i>Gulf Direct Liability</i> (own sales, non-OEM), <i>OEM Liability</i>, <i>Certificates via RRBO</i> and <i>Certificates Bought</i> (all MT). This page updates on the next refresh.</p></div>`;
     }
     const n = (v) => (v == null ? '<span class="muted">–</span>' : inr(v, 0));
     const tot = (k) => sum(ys, (y) => y[k]);
@@ -1322,7 +1323,7 @@
       <div class="table-wrap section"><table><thead><tr><th>Year</th><th>Status</th><th class="n">Total liability</th><th class="n">of which OEM</th><th class="n">Gulf's own</th><th class="n">Via RRBO</th><th class="n">Bought</th><th class="n">Cost of bought</th><th class="n">Certificates</th><th class="n">Gap</th><th class="n">Used oil collected</th></tr></thead>
         <tbody>${ys.map((y, i) => `<tr><td><b>${esc(y.fy)}</b>${y.target ? `<div class="muted small">target ${inr(y.target, 0)}%</div>` : ''}${y.remarks ? `<div class="muted small">${esc(y.remarks)}</div>` : ''}</td><td>${yearPill(y)}</td><td class="n"><b>${n(L[i] || null)}</b></td><td class="n">${n(y.oem)}</td><td class="n">${n(y.direct)}</td><td class="n">${n(y.viaRrbo)}</td><td class="n">${n(y.bought)}</td><td class="n">${y.bought && y.rate ? money(y.bought * y.rate / 100) + `<div class="muted small">@ ₹${inr(y.rate, 2)}/kg</div>` : '–'}</td><td class="n"><b>${n(C[i] || null)}</b>${L[i] ? `<div class="muted small">${pct(C[i], L[i])}%</div>` : ''}</td><td class="n">${L[i] ? (L[i] - C[i] > 0.5 ? `<b class="overdue">${inr(L[i] - C[i], 0)}</b>` : pill('good', 'Covered')) : '–'}</td><td class="n">${inr(y.collected, 1)}</td></tr>`).join('')}</tbody>
         <tfoot><tr><td colspan="2">All years</td><td class="n">${inr(TL, 0)}</td><td class="n">${oemKnown ? inr(tot('oem'), 0) : '–'}</td><td class="n">${oemKnown ? inr(tot('direct'), 0) : '–'}</td><td class="n">${inr(TR, 0)}</td><td class="n">${inr(TB, 0)}</td><td class="n">${money(sum(ys, (y) => (y.bought && y.rate ? y.bought * y.rate / 100 : 0)))}</td><td class="n">${inr(TC, 0)}</td><td class="n">${inr(Math.max(0, TL - TC), 0)}</td><td class="n">${inr(tot('collected'), 1)}</td></tr></tfoot></table></div>
-      <p class="muted small">Liability for a year is worked out on sales two years earlier (Y-2). Total liability includes the OEM share; Gulf's own = total − OEM, and the OEM part moves off Gulf's books only once those OEMs register and take it over. Filed means the annual return is in; it does not by itself mean certificates were bought. Figures come from the EPR Compliance tab of the Google Sheet. Used oil collected is from the collection log, by pickup date.</p>`;
+      <p class="muted small">Liability for a year is worked out on sales two years earlier (Y-2). Total liability includes the OEM share; Gulf's own = total − OEM, and the OEM part moves off Gulf's books only once those OEMs register and take it over. Filed means the annual return is in; it does not by itself mean certificates were bought. Figures come from the EPR Compliance tab of the live workbook. Used oil collected is from the collection log, by pickup date.</p>`;
   }
   function renderOem() {
     const m = state.model, L = m.oemLiability;

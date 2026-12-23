@@ -55,6 +55,16 @@ module.exports = async (req, res) => {
     }
     const type = r.headers.get('content-type') || '';
     const isZip = zip(buf);
+    if ((!r.ok || !isZip) && src.kind === 'sharepoint' && !(req.query && req.query.src) && process.env.SHEET_ID) {
+      // OneDrive failed: serve the Google Sheet rather than nothing, and say so.
+      const g = await fetch(`https://docs.google.com/spreadsheets/d/${encodeURIComponent(process.env.SHEET_ID)}/export?format=xlsx`, { redirect: 'follow' });
+      const gb = Buffer.from(await g.arrayBuffer());
+      if (g.ok && zip(gb)) {
+        res.setHeader('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=300');
+        res.setHeader('X-Source', 'google'); res.setHeader('X-Source-Note', 'OneDrive was not reachable (HTTP ' + r.status + '), so this is the Google Sheet copy.');
+        res.setHeader('Content-Type', XLSX_TYPE); res.status(200).send(gb); return;
+      }
+    }
     if (!r.ok || !isZip) {
       res.status(502).json({
         error: src.kind === 'sharepoint'
@@ -67,6 +77,7 @@ module.exports = async (req, res) => {
     res.setHeader('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=300');
     res.setHeader('X-Fetched-At', new Date().toISOString());
     res.setHeader('X-Source', src.kind);
+    res.setHeader('Access-Control-Expose-Headers', 'X-Source, X-Source-Note, X-Fetched-At');
     if (req.query && req.query.b64) { res.setHeader('Content-Type', 'text/plain'); res.status(200).send(buf.toString('base64')); return; }
     res.setHeader('Content-Type', XLSX_TYPE);
     res.status(200).send(buf);
