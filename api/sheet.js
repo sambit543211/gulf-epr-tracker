@@ -17,7 +17,7 @@ function sourceUrl(req) {
   if (wantSp) {
     const u = process.env.SP_URL;
     if (!u) return { missing: 'SP_URL', status: 500 };
-    return { kind: 'sharepoint', url: u + (u.includes('?') ? '&' : '?') + 'download=1' };
+    return { kind: 'sharepoint', url: u + (u.includes('?') ? '&' : '?') + 'download=1', alt: u };
   }
   const id = process.env.SHEET_ID;
   return id ? { kind: 'google', url: `https://docs.google.com/spreadsheets/d/${encodeURIComponent(id)}/export?format=xlsx` } : { missing: 'SHEET_ID', status: 500 };
@@ -27,11 +27,13 @@ module.exports = async (req, res) => {
   const src = sourceUrl(req);
   if (src.missing) { res.status(src.status).json({ error: src.missing + ' is not set' }); return; }
   try {
-    const r = await fetch(src.url, { redirect: 'follow' });
-    const type = r.headers.get('content-type') || '';
-    const buf = Buffer.from(await r.arrayBuffer());
     // An .xlsx is a zip: it starts with "PK". A sign-in page or error is HTML.
-    const isZip = buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b;
+    const zip = (b) => b.length > 4 && b[0] === 0x50 && b[1] === 0x4b;
+    let r = await fetch(src.url, { redirect: 'follow' });
+    let buf = Buffer.from(await r.arrayBuffer());
+    if (!zip(buf) && src.alt) { r = await fetch(src.alt, { redirect: 'follow' }); buf = Buffer.from(await r.arrayBuffer()); }
+    const type = r.headers.get('content-type') || '';
+    const isZip = zip(buf);
     if (!r.ok || !isZip) {
       res.status(502).json({
         error: src.kind === 'sharepoint'
