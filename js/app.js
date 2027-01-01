@@ -557,32 +557,53 @@
   const flowBar = (f, label) => `<div class="bar3 big" role="img" aria-label="${esc(label || '')} ${pct(f.recv, f.ordered)}% arrived, ${pct(f.transit, f.ordered)}% on the way">
       ${[[f.recv, 1], [f.transit, 3], [f.rest, 2]].filter(([v]) => v > 0.01).map(([v, c]) => `<div style="flex:${v};background:var(--series-${c})"></div>`).join('')}</div>`;
 
-  /** Home "This week": late tankers, the next 7 days one column per day, and what arrived in the last 7 days. */
-  function weekStrip(scope) {
-    const m = state.model;
-    const d0 = Date.UTC(m.asOf.getUTCFullYear(), m.asOf.getUTCMonth(), m.asOf.getUTCDate());
-    const pend = pendingTankers(scope);
-    const late = pend.filter((t) => t.expected && +t.expected < d0).sort(byDate);
-    const days = Array.from({ length: 7 }, (_, i) => ({ t: d0 + i * DAY, list: pend.filter((x) => x.expected && +x.expected >= d0 + i * DAY && +x.expected < d0 + (i + 1) * DAY) }));
-    const due = days.flatMap((d) => d.list);
-    const recent = scope.filter((r) => !r.cancelled).flatMap((r) => r.tankers.filter((t) => t.arrived && t.actual && +t.actual > d0 - 7 * DAY && +t.actual <= d0));
-    const undated = pend.filter((t) => !t.expected);
-    const chip = (t, cls) => `<button type="button" class="wk-tk ${cls || ''}${t.estimated ? ' est' : ''}" data-id="${esc(t.po.id)}" title="${esc(t.po.id)} · ${esc(lotName(t))}${t.estimated ? ' · date estimated' : ''}"><b>${inr(t.qty, 0)} MT</b><span>${esc(t.po.supplier)}</span><small>${esc(t.po.id)} → ${esc(t.plant)}</small></button>`;
-    const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    return `<div class="card wk section">
-      <div class="wk-head"><h3>This week</h3>
-        <div class="wk-stats">
-          <span class="wk-s"><b>${due.length}</b> tanker${due.length === 1 ? '' : 's'} due · ${mt(sum(due, (t) => t.qty), 0)}</span>
-          <span class="wk-s ${late.length ? 'bad' : ''}"><b>${late.length}</b> late · ${mt(sum(late, (t) => t.qty), 0)}</span>
-          <span class="wk-s ${recent.length ? 'ok' : ''}"><b>${recent.length}</b> arrived in the last 7 days${recent.length ? ' · ' + mt(sum(recent, (t) => t.received || t.qty), 0) : ''}</span>
-          ${undated.length ? `<span class="wk-s"><b>${undated.length}</b> with no date</span>` : ''}
-        </div></div>
-      <div class="wk-grid">
-        <div class="wk-col late${late.length ? '' : ' empty'}"><div class="wk-d"><span>Late</span><b>${late.length || '–'}</b></div>${late.slice(0, 3).map((t) => chip(t, 'bad')).join('')}${late.length > 3 ? `<a href="#" class="wk-more" data-goto="sourcing|overdue|all">+${late.length - 3} more</a>` : ''}</div>
-        ${days.map((d, i) => { const dt = new Date(d.t); return `<div class="wk-col${i === 0 ? ' today' : ''}${d.list.length ? '' : ' empty'}"><div class="wk-d"><span>${i === 0 ? 'Today' : WD[dt.getUTCDay()]}</span><b>${dt.getUTCDate()}</b></div>${d.list.map((t) => chip(t)).join('')}</div>`; }).join('')}
+  /** Home centrepiece: what is still to come, week by week, stacked by plant. Independent of the month chips. */
+  function arrivalsBoard(scope) {
+    const m = state.model, w0 = weekStart(m.asOf), d0 = Date.UTC(m.asOf.getUTCFullYear(), m.asOf.getUTCMonth(), m.asOf.getUTCDate());
+    const pend = pendingTankers(openPOs(scope)).sort(byDate);
+    const qty = (l) => sum(l, (t) => t.qty);
+    // Late = an entered expected date has passed. An estimate that has passed (or no date at all) means a date is needed.
+    const late = pend.filter((t) => t.overdue && !t.estimated);
+    const undated = pend.filter((t) => !t.expected || (t.overdue && t.estimated));
+    const dated = pend.filter((t) => t.expected && !t.overdue);
+    const within = (days) => dated.filter((t) => +t.expected < d0 + days * DAY);
+    const WEEKS = 8;
+    const cols = [{ key: 'late', label: 'Late', sub: 'past due', list: late, late: true }];
+    for (let i = 0; i < WEEKS; i++) {
+      const from = w0 + i * 7 * DAY;
+      cols.push({ key: 'w' + i, label: i === 0 ? 'This week' : i === 1 ? 'Next week' : fshort(new Date(from)), sub: i < 2 ? fshort(new Date(from)) : 'w/c', list: dated.filter((t) => weekStart(t.expected) === from) });
+    }
+    const later = dated.filter((t) => weekStart(t.expected) >= w0 + WEEKS * 7 * DAY);
+    if (later.length) cols.push({ key: 'later', label: 'Later', sub: 'after ' + fshort(new Date(w0 + WEEKS * 7 * DAY)), list: later });
+    if (undated.length) cols.push({ key: 'nodate', label: 'Date needed', sub: 'ask re-refiner', list: undated, nodate: true });
+    const plants = [...new Set(pend.map((t) => t.plant))].sort();
+    const PC = ['var(--series-1)', 'var(--series-3)', 'var(--series-2)', 'var(--good)'];
+    const pc = (pl) => PC[Math.max(0, plants.indexOf(pl)) % PC.length];
+    const max = Math.max(1, ...cols.map((c) => qty(c.list)));
+    const firstSel = (cols.find((c) => c.late && c.list.length) || cols.find((c) => !c.nodate && c.list.length) || cols.find((c) => c.list.length) || cols[0]).key;
+    const nEst = (l) => l.filter((t) => t.estimated).length;
+    const kpi = (cls, label, l, note) => `<div class="ab-k ${cls}"><span>${label}</span><b>${inr(qty(l), 0)}<small> MT</small></b><em>${l.length} tanker${l.length === 1 ? '' : 's'}${note ? ' · ' + note : ''}</em></div>`;
+    if (!pend.length) return `<div class="card ab section"><div class="card-head"><div><h3>Expected arrivals</h3><p class="hint">Nothing is still to come for this selection.</p></div></div></div>`;
+    return `<div class="card ab section">
+      <div class="card-head"><div><h3>Expected arrivals</h3><p class="hint">${inr(qty(pend), 0)} MT still to come in ${pend.length} tankers, by expected arrival week. Tap a bar for the tankers.</p></div></div>
+      <div class="ab-kpis">
+        ${kpi(late.length ? 'bad' : '', 'Late', late, late.length ? 'past the agreed date' : 'none past an agreed date')}
+        ${kpi('', 'Next 7 days', within(7), nEst(within(7)) ? nEst(within(7)) + ' estimated' : '')}
+        ${kpi('', 'Next 30 days', within(30), nEst(within(30)) ? nEst(within(30)) + ' estimated' : '')}
+        ${kpi(undated.length ? 'warn' : '', 'Date needed', undated, undated.length ? 'no agreed date yet' : 'all have dates')}
       </div>
-      ${!due.length ? '<p class="wk-none">Nothing is due in the next 7 days.</p>' : ''}
-      ${pend.some((t) => t.estimated) ? '<p class="hint" style="margin:8px 0 0">Dashed tankers have estimated dates. Tap one to see its PO.</p>' : ''}
+      <div class="ab-chart" role="tablist" aria-label="Expected arrivals by week">
+        ${cols.map((c) => { const q = qty(c.list); const byP = plants.flatMap((pl) => [[pl, false], [pl, true]].map(([p2, e]) => [p2, e, qty(c.list.filter((t) => t.plant === p2 && !!t.estimated === e))])).filter(([, , v]) => v > 0.01);
+          return `<button type="button" role="tab" class="ab-col${c.late ? ' late' : ''}${c.nodate ? ' nodate' : ''}${q > 0.01 ? '' : ' empty'}" data-ab="${c.key}" aria-selected="${c.key === firstSel}" ${q > 0.01 ? '' : 'disabled'}>
+            <span class="ab-v">${q > 0.01 ? inr(q, 0) : ''}</span>
+            <span class="ab-bar" style="height:${q > 0.01 ? Math.max(6, (q / max) * 100) : 0}%">${byP.map(([pl, e, v]) => `<i class="${e || c.nodate ? 'est' : ''}" style="flex:${v};--c:${c.late ? 'var(--critical)' : pc(pl)}" title="${esc(pl)}${e ? ' (estimated date)' : ''}: ${inr(v, 1)} MT"></i>`).join('')}</span>
+            <span class="ab-l"><b>${esc(c.label)}</b><small>${esc(c.sub)}</small></span>
+          </button>`; }).join('')}
+      </div>
+      <div class="legend ab-leg">${plants.map((pl) => `<span><i class="swatch" style="background:${pc(pl)}"></i>${esc(pl)}</span>`).join('')}<span><i class="swatch" style="background:var(--critical)"></i>Late</span>${pend.some((t) => t.estimated) ? '<span><i class="swatch est-sw"></i>Striped = estimated date (no date entered on PO Deliveries)</span>' : ''}</div>
+      ${cols.filter((c) => c.list.length).map((c) => `<div class="ab-list" data-ab-list="${c.key}" ${c.key === firstSel ? '' : 'hidden'}>
+        <div class="arr-gh${c.late ? ' late' : ''}"><span>${esc(c.label === 'Late' ? 'Late, past expected date' : c.label === 'Date needed' ? 'Date needed: no agreed arrival date (estimate shown if any)' : c.label.startsWith('This') || c.label.startsWith('Next') ? c.label + ' (w/c ' + c.sub + ')' : 'Week of ' + c.label)}</span><span>${inr(qty(c.list), 1)} MT</span></div>
+        ${c.list.map(tankerRow).join('')}</div>`).join('')}
     </div>`;
   }
 
@@ -613,8 +634,9 @@
 
   function renderHome() {
     const m = state.model, cm = monthOf(m.asOf), lm = addMonths(cm, -1);
-    const sel = state.home.mo === 'all' || state.home.mo === 'every' ? state.home.mo : state.home.mo || cm;
     const scope = posInScope();
+    // Default to this month's POs; early in a month with none placed yet, show all open POs instead.
+    const sel = state.home.mo === 'all' || state.home.mo === 'every' ? state.home.mo : state.home.mo || (scope.some((r) => !r.cancelled && r.month === cm) ? cm : 'all');
     const rows = sel === 'all' ? openPOs(scope) : sel === 'every' ? scope : scope.filter((r) => r.month === sel);
     const f = flowOf(rows);
     const value = sum(f.act, (r) => valueL(r, r.poQty)), valueRecv = sum(f.act, (r) => valueL(r, r.received));
@@ -631,8 +653,6 @@
     const pend = pendingTankers(rows).sort(byDate);
     const late = pend.filter((t) => t.overdue);
     const next = pend.find((t) => !t.overdue && t.expected);
-    const arrivedT = f.act.flatMap((r) => r.tankers.filter((t) => t.arrived)).sort((a, b) => (b.actual ? +b.actual : 0) - (a.actual ? +a.actual : 0));
-    const groups = arrivalGroups(pend, m.asOf);
     const selName = sel === 'all' ? 'All open POs' : sel === 'every' ? 'All POs to date' : 'POs placed in ' + fmonth(sel);
     const chip = (v, label, sub) => `<button class="chip" data-home-mo="${v}" aria-pressed="${String(sel) === String(v)}">${label}<small>${sub}</small></button>`;
     const nPO = (fn) => scope.filter(fn).filter((r) => !r.cancelled).length;
@@ -669,7 +689,7 @@
     ];
 
     root.innerHTML = `
-      ${weekStrip(scope)}
+      ${arrivalsBoard(scope)}
       <div class="home-top section">
         <div class="pulse orders">
           <div class="seg hero-seg no-print" role="group" aria-label="Which orders">
@@ -685,27 +705,23 @@
           <div class="line">${next ? `Next tanker <b>${fshort(next.expected)}</b>` : f.toCome > 0.01 ? 'No tanker dates yet' : 'All delivered'}${late.length ? ` · <b class="late-txt">${late.length} late</b>` : ''}${f.short > 0.5 ? ` · ${inr(f.short, 1)} MT short-closed on delivered POs` : ''}</div>
           <button class="go-pill no-print" data-goto="sourcing||${sel === 'all' || sel === 'every' ? 'all' : 'month'}">See these POs <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
         </div>
-        <div class="card arrivals">
-          <div class="card-head"><div><h3>Expected arrivals</h3><p class="hint">${pend.length} tanker${pend.length === 1 ? '' : 's'}, ${inr(sum(pend, (t) => t.qty), 0)} MT still to come${pend.some((t) => t.estimated) ? ' · dotted dates are estimates' : ''}</p></div></div>
-          ${groups.length ? groups.map((g) => `<div class="arr-group"><div class="arr-gh${g.key === -1 ? ' late' : ''}"><span>${esc(g.label)}</span><span>${inr(sum(g.list, (t) => t.qty), 0)} MT</span></div>${g.list.map(tankerRow).join('')}</div>`).join('')
-            : `<p class="muted">${f.act.length ? 'Everything ordered has arrived.' : 'No orders in this selection.'}</p>`}
-          ${arrivedT.length ? `<details class="arr-done"><summary>Arrived: ${arrivedT.length} tanker${arrivedT.length === 1 ? '' : 's'}, ${inr(sum(arrivedT, (t) => t.received || t.qty), 1)} MT</summary>${arrivedT.map(tankerRow).join('')}</details>` : ''}
-        </div>
-      </div>
-
-      <div class="grid g-2 section">
-        <div class="card"><div class="card-head"><div><h3>From whom</h3><p class="hint">Per vendor: arrived, on the way and still to come. Select one to see its POs.</p></div></div>
+        <div class="card fromwhom"><div class="card-head"><div><h3>From whom</h3><p class="hint">Per vendor: arrived, on the way and still to come. Select one to see its POs.</p></div></div>
           <div class="vlist">${vendors.map(vendorRow).join('') || '<p class="muted">No orders in this selection.</p>'}</div>
           <div class="legend" style="margin-top:8px"><span><i class="swatch" style="background:var(--series-1)"></i>Arrived</span><span><i class="swatch" style="background:var(--series-3)"></i>On the way</span><span><i class="swatch" style="background:var(--series-2)"></i>Yet to dispatch</span></div>
         </div>
-        <div><h2 class="sub-title" style="margin-top:4px">To which plant</h2>${plantsG.map(plantCard).join('') || '<p class="muted">No orders in this selection.</p>'}</div>
       </div>
+
+      <div class="section"><h2 class="sub-title">To which plant</h2><div class="grid g-2">${plantsG.map(plantCard).join('') || '<p class="muted">No orders in this selection.</p>'}</div></div>
 
       <div class="grid g-2 section">
         <div class="card"><h3>Needs attention</h3><p class="hint">As of ${fdate(m.asOf)}</p>${attentionList(attentionItems(scope))}</div>
         ${chartCard('chTrend', 'Ordered vs arrived, last 6 months', 'RRBO ordered (by PO month) and arrived at plants (by arrival date), MT', trendMonths.map(fmonth), trend, {})}
       </div>
       ${complianceStrip()}`;
+    root.querySelectorAll('.ab-col[data-ab]').forEach((b) => b.addEventListener('click', () => {
+      root.querySelectorAll('.ab-col').forEach((x) => x.setAttribute('aria-selected', String(x === b)));
+      root.querySelectorAll('.ab-list').forEach((l) => { l.hidden = l.dataset.abList !== b.dataset.ab; });
+    }));
     root.querySelectorAll('[data-home-mo]').forEach((b) => b.addEventListener('click', () => { state.home.mo = /^(all|every)$/.test(b.dataset.homeMo) ? b.dataset.homeMo : +b.dataset.homeMo; render(); }));
     root.querySelectorAll('[data-vendor]').forEach((el) => {
       const go = () => { state.filters.refiner = el.dataset.vendor; state.po.stage = ''; state.po.scope = 'all'; state.filters.month = ''; buildFilters(); setTab('sourcing'); };
