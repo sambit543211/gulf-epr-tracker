@@ -143,6 +143,18 @@
       st.plants.forEach((p) => { const u = sum(cons.data.filter((x) => x.plant === p.plant && x.date <= model.asOf), (x) => x.mt); p.stock += p.used - u; p.used = u; });
     }
     st.plants.forEach((p) => { p.calcStock = p.stock; });
+    // Where a SAP month shows more consumption than the batch log has, add the gap as one month-total line,
+    // so months the batch file has not caught up with still count (Consumption tab, run-rate).
+    st.sapFill = [];
+    if (sap) sap.data.forEach((mo) => mo.plants.forEach((sp) => {
+      const have = sum(st.usage.filter((u) => u.plant === sp.plant && u.month === mo.month), (u) => u.mt);
+      const gap = sp.consumed - have;
+      if (gap > 0.5) {
+        const d = new Date(mo.periodEnd - DAY);
+        const row = { id: 'SAP ' + fmonth(mo.month), date: d, month: mo.month, plant: sp.plant, product: 'SAP month total (not split by batch)', batch: 'RRBO Summary', mt: gap, src: 'sap' };
+        st.usage.push(row); st.sapFill.push(row);
+      }
+    }));
     const s = sap && sap.data.length ? sap.data[sap.data.length - 1] : null;
     model.sap = s ? Object.assign({ src: sap.src }, s) : null;
     if (s) {
@@ -167,9 +179,9 @@
       const p = m.stock.plants.find((x) => x.plant === sp.plant);
       const recv = sum(tankersAt(m, sp.plant, from, to), (t) => t.received || t.qty);
       const undated = sum(tankersAt(m, sp.plant, null), (t) => t.received || t.qty);
-      const used = sum(m.stock.usage.filter((u) => u.plant === sp.plant && +u.date >= from && +u.date < to), (u) => u.mt);
+      const used = sum(m.stock.usage.filter((u) => u.src !== 'sap' && u.plant === sp.plant && +u.date >= from && +u.date < to), (u) => u.mt);
       const close = p ? p.calcStock - (p.sapAnchor ? p.sapAnchor.arrAfter - p.sapAnchor.useAfter : 0) : null;
-      const lastUse = m.stock.usage.filter((u) => u.plant === sp.plant).reduce((a, u) => (!a || u.date > a ? u.date : a), null);
+      const lastUse = m.stock.usage.filter((u) => u.src !== 'sap' && u.plant === sp.plant).reduce((a, u) => (!a || u.date > a ? u.date : a), null);
       return { plant: sp.plant, sap: sp, recv, undated, used, close, lastUse };
     });
     const key = (po) => String(po || '').replace(/\D/g, '');
@@ -188,7 +200,7 @@
     const cmp = (t, sv, what) => `<td class="n" data-label="${what}: SAP">${inr(sv, 1)}</td><td class="n" data-label="${what}: tracker">${t == null ? '–' : inr(t, 1)}</td><td data-label="">${t == null ? '' : off(t, sv) ? pill('warning', (t > sv ? '+' : '') + inr(t - sv, 1)) : pill('good', 'Match')}</td>`;
     const notes = [];
     rows.forEach((o) => {
-      if (off(o.used, o.sap.consumed)) notes.push(`<b>${esc(o.plant)} consumption:</b> SAP shows ${inr(o.sap.consumed, 1)} MT used in ${esc(mo)}, the ${esc(state.model.stock.usageSrc)} has ${inr(o.used, 1)} MT${o.lastUse ? ` (last batch ${fshort(o.lastUse)})` : ''}. Add the missing batches there.`);
+      if (off(o.used, o.sap.consumed)) notes.push(`<b>${esc(o.plant)} consumption:</b> SAP shows ${inr(o.sap.consumed, 1)} MT used in ${esc(mo)}, the ${esc(state.model.stock.usageSrc)} has ${inr(o.used, 1)} MT${o.lastUse ? ` (last batch ${fshort(o.lastUse)})` : ''}. The tracker counts the ${inr(o.sap.consumed - o.used, 1)} MT gap as one SAP month-total line until the batches are added.`);
       if (off(o.recv, o.sap.received)) notes.push(`<b>${esc(o.plant)} receipts:</b> SAP ${inr(o.sap.received, 1)} MT vs ${inr(o.recv, 1)} MT with an arrival date in ${esc(mo)} on PO Deliveries${o.undated > 0.01 ? `; ${inr(o.undated, 1)} MT more has arrived with no date` : ''}. Check the arrival dates and quantities.`);
     });
     if (extra.length) notes.push(`<b>Closed in SAP, still open here:</b> ${extra.map((r) => `${esc(r.id)} (${inr(r.balance, 2)} MT left)`).join(', ')}. If nothing more is coming, set Delivered? = Yes on RRBO Procurement.`);
@@ -518,7 +530,7 @@
     if (eprPend.length) add('warning', `EPR credits awaited on ${eprPend.length} delivered PO${eprPend.length > 1 ? 's' : ''}`, mt(sum(eprPend, (r) => r.eprPending), 0), { ids: idsOf(eprPend), go: 'sourcing|Delivered – EPR pending|all' });
     const confirm = rows.filter((r) => r.stage === 'Arrived – confirm delivery');
     if (confirm.length) add('warning', `Mark Delivered? = Yes on ${confirm.length} arrived PO${confirm.length > 1 ? 's' : ''}`, mt(sum(confirm, (r) => r.received), 0), { ids: idsOf(confirm), note: 'Until then the stock is not counted at the plant.', go: 'sourcing|Arrived – confirm delivery|all' });
-    const lastBlend = m.stock.usage.filter(inPlant).reduce((a, u) => (!a || u.date > a ? u.date : a), null);
+    const lastBlend = m.stock.usage.filter((u) => inPlant(u) && u.src !== 'sap').reduce((a, u) => (!a || u.date > a ? u.date : a), null);
     if (lastBlend && daysBetween(lastBlend, m.asOf) > 14) add('warning', `No blends logged${state.filters.plant ? ' at ' + esc(state.filters.plant) : ''} since ${fshort(lastBlend)}`, daysBetween(lastBlend, m.asOf) + ' days', { note: 'Plant stock is overstated until the blend log is brought up to date.', go: 'consumption' });
     const sc = sapCheck();
     if (sc && sc.issues) add('warning', `Tracker differs from SAP month-end (${fmonth(sc.s.month)})`, `${sc.issues} item${sc.issues === 1 ? '' : 's'}`, { note: 'Receipts, consumption, stock or open POs do not agree with the RRBO Summary.', go: 'plant' });
@@ -1314,7 +1326,7 @@
     const prevUse = pm ? sum(usage.filter((u) => u.month === pm), (u) => u.mt) : null;
     const plantNames = [...new Set(m.stock.plants.map((p) => p.plant).concat(usage.map((u) => u.plant)))].filter((p) => !state.filters.plant || p === state.filters.plant);
     const rr = runRate(state.filters.plant);
-    const lastBlend = usage.reduce((a, u) => (!a || u.date > a ? u.date : a), null);
+    const lastBlend = usage.filter((u) => u.src !== 'sap').reduce((a, u) => (!a || u.date > a ? u.date : a), null);
     const firstBlend = usage.reduce((a, u) => (!a || u.date < a ? u.date : a), null);
     const months = [...new Set(usage.map((u) => u.month).concat(plan.map((p) => p.month)).concat([monthOf(m.asOf)]))].sort((a, b) => a - b);
     const colors = ['--series-1', '--series-3', '--series-2'];
@@ -1580,7 +1592,7 @@
       if (c.barrels == null) gaps.push('No. of Barrels');
       if (gaps.length) collIssues.push([c.id, c.source, gaps.join(', ') + ' blank']);
     });
-    const lastBlend = m.stock.usage.reduce((a, u) => (!a || u.date > a ? u.date : a), null);
+    const lastBlend = m.stock.usage.filter((u) => u.src !== 'sap').reduce((a, u) => (!a || u.date > a ? u.date : a), null);
     const behind = lastBlend ? daysBetween(lastBlend, m.asOf) : 0;
     root.innerHTML = `
       <div class="grid g-kpi section">
