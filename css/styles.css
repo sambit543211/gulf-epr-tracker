@@ -800,3 +800,15 @@ ol.timeline li b { color: var(--text-primary); }
 .sap-po { margin-top: 10px; }
 .sap-po summary { cursor: pointer; font-weight: 700; font-size: 13px; color: var(--series-1); padding: 6px 0; }
 @media (max-width: 719px) { .sap .card-head { flex-direction: column; gap: 6px; } .sap-t.stack td[data-label=""] { text-align: right; border-bottom: 1px solid var(--grid); padding-bottom: 8px; } }
+
+/* ---------- Home: month view first, full width ---------- */
+.pulse.orders.wide { display: grid; gap: 18px; }
+.pulse.orders.wide .pw-r .arr-mo { margin: 0; height: 100%; box-sizing: border-box; }
+.pulse.orders.wide .pw-r .arr-mo-h b { font-size: 30px; }
+.pulse.orders.wide .pw-r .arr-mo-bar { height: 16px; margin: 14px 0 12px; }
+.pulse.orders.wide .pw-r .arr-mo-l li { font-size: 14px; }
+@media (min-width: 900px) {
+  .pulse.orders.wide { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 22px; align-items: stretch; }
+  .pulse.orders.wide .four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+.pulse.orders.wide .pw-l, .pulse.orders.wide .pw-r { position: relative; z-index: 1; }

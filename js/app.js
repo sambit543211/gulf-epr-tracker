@@ -127,7 +127,7 @@
     if (s) window.LIVE_SAP = s;
   }
   function extrasNow() {
-    const get = (live, def, fn) => { if (live) return live; if (def) { try { return { data: fn(b64ToBuf(def.base64)), src: 'saved' }; } catch (e) { console.warn('saved side file unreadable', e); } } return null; };
+    const get = (live, def, fn) => /* def: optional local copy from tools/bundle-extras.js, not deployed */ { if (live) return live; if (def) { try { return { data: fn(b64ToBuf(def.base64)), src: 'saved' }; } catch (e) { console.warn('saved side file unreadable', e); } } return null; };
     return { cons: get(window.LIVE_CONS, window.DEFAULT_CONS, EPRParser.parseBatchFile), sap: get(window.LIVE_SAP, window.DEFAULT_SAP, EPRParser.parseSapSummary) };
   }
   const tankersAt = (model, pl, from, to) => model.procurement.filter((r) => !r.cancelled).flatMap((r) => r.tankers.filter((t) => t.arrived && !t.cancelled && (t.plant || r.plant) === pl && (from == null ? !t.actual : t.actual && +t.actual >= from && +t.actual < to)));
@@ -729,7 +729,7 @@
     const m = state.model, cm = monthOf(m.asOf), lm = addMonths(cm, -1);
     const scope = posInScope();
     // Default to this month's POs; early in a month with none placed yet, show all open POs instead.
-    const sel = state.home.mo === 'all' || state.home.mo === 'every' ? state.home.mo : state.home.mo || (scope.some((r) => !r.cancelled && r.month === cm) ? cm : 'all');
+    const sel = state.home.mo === 'all' || state.home.mo === 'every' ? state.home.mo : state.home.mo || (scope.some((r) => !r.cancelled && r.month === cm) ? cm : scope.some((r) => !r.cancelled && r.month === lm) ? lm : 'all');
     const rows = sel === 'all' ? openPOs(scope) : sel === 'every' ? scope : scope.filter((r) => r.month === sel);
     const f = flowOf(rows);
     const value = sum(f.act, (r) => valueL(r, r.poQty)), valueRecv = sum(f.act, (r) => valueL(r, r.received));
@@ -744,7 +744,7 @@
       { k: 'pending', label: 'Yet to dispatch', mt: f.rest, color: 'var(--series-2)', sub: `not left the re-refiner${valuePend ? ' · ' + money(valuePend) : ''}` },
     ];
     const pend = pendingTankers(rows).sort(byDate);
-    const late = pend.filter((t) => t.overdue);
+    const late = pend.filter((t) => t.overdue && !t.estimated);
     const next = pend.find((t) => !t.overdue && t.expected);
     const selName = sel === 'all' ? 'All open POs' : sel === 'every' ? 'All POs to date' : 'POs placed in ' + fmonth(sel);
     const chip = (v, label, sub) => `<button class="chip" data-home-mo="${v}" aria-pressed="${String(sel) === String(v)}">${label}<small>${sub}</small></button>`;
@@ -782,9 +782,8 @@
     ];
 
     root.innerHTML = `
-      ${arrivalsBoard(scope)}
-      <div class="home-top section">
-        <div class="pulse orders">
+      <div class="section">
+        <div class="pulse orders wide"><div class="pw-l">
           <div class="seg hero-seg no-print" role="group" aria-label="Which orders">
             ${chip(cm, 'This month', MONTHS[new Date(cm).getUTCMonth()] + ' · ' + nPO((r) => r.month === cm))}${chip(lm, 'Last month', MONTHS[new Date(lm).getUTCMonth()] + ' · ' + nPO((r) => r.month === lm))}${chip('all', 'All open', String(openPOs(scope).length) + ' POs')}${chip('every', 'All POs', String(nPO(() => true)) + ' total')}
           </div>
@@ -793,18 +792,19 @@
             ${four.map((x) => `<div class="four-k k-${x.k}"><span class="fl"><i style="background:${x.color}"></i>${x.label}</span><b>${x.mt < 0.05 ? "0" : inr(x.mt, x.mt >= 100 ? 0 : 1)}<small> MT</small></b><span class="fs">${x.sub}</span></div>`).join('')}
           </div>
           ${flowBar(f, 'Orders')}
-          ${sel !== 'all' && sel !== 'every' ? arrivalsBlock(arrivalsInMonth(scope, sel), sel) : ''}
           <div class="line">Yet to arrive <b>${inr(f.toCome, 1)} MT</b>${f.toCome > 0.01 ? ` (${inr(f.transit, 1)} in transit + ${inr(f.rest, 1)} yet to dispatch)` : ''}</div>
           <div class="line">${next ? `Next tanker <b>${fshort(next.expected)}</b>` : f.toCome > 0.01 ? 'No tanker dates yet' : 'All delivered'}${late.length ? ` · <b class="late-txt">${late.length} late</b>` : ''}${f.short > 0.5 ? ` · ${inr(f.short, 1)} MT short-closed on delivered POs` : ''}</div>
           <button class="go-pill no-print" data-goto="sourcing||${sel === 'all' || sel === 'every' ? 'all' : 'month'}">See these POs <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
-        </div>
+        </div><div class="pw-r">${(() => { const amo = sel !== 'all' && sel !== 'every' ? sel : (arrivalsInMonth(scope, cm).total > 0.01 ? cm : lm); return arrivalsBlock(arrivalsInMonth(scope, amo), amo); })()}</div></div>
+      </div>
+      ${arrivalsBoard(scope)}
+      <div class="grid g-2 section">
         <div class="card fromwhom"><div class="card-head"><div><h3>From whom</h3><p class="hint">Per vendor: arrived, on the way and still to come. Select one to see its POs.</p></div></div>
           <div class="vlist">${vendors.map(vendorRow).join('') || '<p class="muted">No orders in this selection.</p>'}</div>
           <div class="legend" style="margin-top:8px"><span><i class="swatch" style="background:var(--series-1)"></i>Arrived</span><span><i class="swatch" style="background:var(--series-3)"></i>On the way</span><span><i class="swatch" style="background:var(--series-2)"></i>Yet to dispatch</span></div>
         </div>
+        <div><h2 class="sub-title" style="margin-top:4px">To which plant</h2>${plantsG.map(plantCard).join('') || '<p class="muted">No orders in this selection.</p>'}</div>
       </div>
-
-      <div class="section"><h2 class="sub-title">To which plant</h2><div class="grid g-2">${plantsG.map(plantCard).join('') || '<p class="muted">No orders in this selection.</p>'}</div></div>
 
       <div class="grid g-2 section">
         <div class="card"><h3>Needs attention</h3><p class="hint">As of ${fdate(m.asOf)}</p>${attentionList(attentionItems(scope))}</div>
