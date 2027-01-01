@@ -587,6 +587,30 @@
   }
 
   // ---------- 1. Home: this month's orders ----------
+  /** Tankers that arrived in month `mo` (by arrival date), split by the month their PO was placed. */
+  function arrivalsInMonth(scope, mo) {
+    const end = addMonths(mo, 1), prev = addMonths(mo, -1);
+    const tk = scope.filter((r) => !r.cancelled).flatMap((r) => r.tankers.filter((t) => t.arrived && !t.cancelled && t.actual && +t.actual >= mo && +t.actual < end).map((t) => ({ r, mt: t.received || t.qty })));
+    const undated = scope.filter((r) => !r.cancelled && r.month <= mo).flatMap((r) => r.tankers.filter((t) => t.arrived && !t.cancelled && !t.actual).map((t) => ({ r, mt: t.received || t.qty })));
+    const part = (fn, key, label, color) => { const l = tk.filter(fn); return { key, label, color, mt: sum(l, (x) => x.mt), ids: [...new Set(l.map((x) => x.r.id))] }; };
+    const parts = [
+      part((x) => x.r.month === mo, 'this', `${MONTHS[new Date(mo).getUTCMonth()]} POs`, 'var(--series-1)'),
+      part((x) => x.r.month === prev, 'prev', `${MONTHS[new Date(prev).getUTCMonth()]} POs`, 'var(--series-3)'),
+      part((x) => x.r.month !== mo && x.r.month !== prev, 'older', 'earlier POs', 'rgba(255,255,255,.55)'),
+    ];
+    return { total: sum(tk, (x) => x.mt), n: tk.length, parts, undated: sum(undated, (x) => x.mt), undatedIds: [...new Set(undated.map((x) => x.r.id))] };
+  }
+  function arrivalsBlock(a, mo) {
+    const name = fmonth(mo);
+    const shown = a.parts.filter((p) => p.mt > 0.01);
+    return `<div class="arr-mo">
+      <div class="arr-mo-h"><span>Arrived at plants in ${esc(name)}</span><b>${inr(a.total, 1)}<small> MT</small></b></div>
+      ${a.total > 0.01 ? `<div class="arr-mo-bar" role="img" aria-label="Arrivals in ${esc(name)} by PO month">${shown.map((p) => `<i style="flex:${p.mt};background:${p.color}" title="${esc(p.label)}: ${inr(p.mt, 1)} MT"></i>`).join('')}</div>
+      <ul class="arr-mo-l">${shown.map((p) => `<li><i style="background:${p.color}"></i><span>from ${esc(p.label)}</span><b>${inr(p.mt, 1)} MT</b><small>${p.ids.map(esc).join(', ')}</small></li>`).join('')}</ul>` : `<p class="arr-mo-none">No tanker has arrived in ${esc(name)} yet.</p>`}
+      ${a.undated > 0.01 ? `<p class="arr-mo-note">${inr(a.undated, 1)} MT arrived with no arrival date (${a.undatedIds.map(esc).join(', ')}), so not counted in a month. Add the date on PO Deliveries.</p>` : ''}
+    </div>`;
+  }
+
   function renderHome() {
     const m = state.model, cm = monthOf(m.asOf), lm = addMonths(cm, -1);
     const sel = state.home.mo === 'all' || state.home.mo === 'every' ? state.home.mo : state.home.mo || cm;
@@ -656,6 +680,7 @@
             ${four.map((x) => `<div class="four-k k-${x.k}"><span class="fl"><i style="background:${x.color}"></i>${x.label}</span><b>${x.mt < 0.05 ? "0" : inr(x.mt, x.mt >= 100 ? 0 : 1)}<small> MT</small></b><span class="fs">${x.sub}</span></div>`).join('')}
           </div>
           ${flowBar(f, 'Orders')}
+          ${sel !== 'all' && sel !== 'every' ? arrivalsBlock(arrivalsInMonth(scope, sel), sel) : ''}
           <div class="line">Yet to arrive <b>${inr(f.toCome, 1)} MT</b>${f.toCome > 0.01 ? ` (${inr(f.transit, 1)} in transit + ${inr(f.rest, 1)} yet to dispatch)` : ''}</div>
           <div class="line">${next ? `Next tanker <b>${fshort(next.expected)}</b>` : f.toCome > 0.01 ? 'No tanker dates yet' : 'All delivered'}${late.length ? ` · <b class="late-txt">${late.length} late</b>` : ''}${f.short > 0.5 ? ` · ${inr(f.short, 1)} MT short-closed on delivered POs` : ''}</div>
           <button class="go-pill no-print" data-goto="sourcing||${sel === 'all' || sel === 'every' ? 'all' : 'month'}">See these POs <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>

@@ -769,3 +769,18 @@ ol.timeline li b { color: var(--text-primary); }
   .wk-tk { flex: 1 1 140px; }
   .wk-none { display: block; font-size: 13px; color: var(--text-muted); margin: 6px 0 0; }
 }
+
+/* ---------- Home hero: arrivals in the month, split by PO month ---------- */
+.arr-mo { margin: 14px 0 6px; padding: 12px; border-radius: 14px; background: rgba(255, 255, 255, .07); border: 1px solid rgba(255, 255, 255, .12); }
+.arr-mo-h { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 12.5px; font-weight: 700; color: var(--hero-fg-2, rgba(255,255,255,.8)); }
+.arr-mo-h b { font: 800 22px/1 var(--font-head); color: #fff; }
+.arr-mo-h small { font-size: 12px; font-weight: 700; opacity: .8; }
+.arr-mo-bar { display: flex; height: 10px; border-radius: 99px; overflow: hidden; gap: 2px; margin: 10px 0 8px; }
+.arr-mo-bar i { display: block; min-width: 3px; }
+.arr-mo-l { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.arr-mo-l li { display: grid; grid-template-columns: 10px 1fr auto; gap: 2px 8px; align-items: center; font-size: 12.5px; color: rgba(255, 255, 255, .85); }
+.arr-mo-l li i { width: 9px; height: 9px; border-radius: 3px; }
+.arr-mo-l li b { color: #fff; font-weight: 800; }
+.arr-mo-l li small { grid-column: 2 / 4; font-size: 11px; color: rgba(255, 255, 255, .6); margin-top: -2px; }
+.arr-mo-note, .arr-mo-none { font-size: 11.5px; color: rgba(255, 255, 255, .7); margin: 8px 0 0; }
+@media print { .arr-mo { background: none; border-color: #ccc; } .arr-mo-h b, .arr-mo-l li b { color: #000; } }
