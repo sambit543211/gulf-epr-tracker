@@ -63,6 +63,7 @@
 
   function load(buf, name, source) {
     const model = EPRParser.parse(buf, name);
+    applyExtras(model);
     if (!model.oemLiability && window.OEM_SHEET) model.oemLiability = window.OEM_SHEET;
     if (!model.oemLiability && window.OEM_LIABILITY_SEED) model.oemLiability = window.OEM_LIABILITY_SEED;
     const first = !state.model;
@@ -100,7 +101,7 @@
       const buf = await r.arrayBuffer();
       const srcName = r.headers.get('X-Source') === 'sharepoint' ? 'OneDrive' : 'Google Sheet';
       state.live = { at: new Date(), src: srcName, note: r.headers.get('X-Source-Note') || '' };
-      await loadOemSheet();
+      await Promise.all([loadOemSheet(), loadExtras()]);
       load(buf, srcName, 'live');
     } catch (e) {
       console.warn('Live sheet not loaded', e);
@@ -114,6 +115,96 @@
       const r = await fetch(LIVE_URL + '?part=oem');
       if (r.ok) window.OEM_SHEET = EPRParser.parseOem(await r.arrayBuffer());
     } catch (e) { console.warn('OEM sheet not loaded', e); }
+  }
+  /** Side files on OneDrive: batch-wise consumption (?part=cons) and the monthly SAP summary (?part=sap). */
+  async function loadExtras() {
+    const one = async (part, fn) => {
+      try { const r = await fetch(LIVE_URL + '?part=' + part); if (r.ok) return { data: fn(await r.arrayBuffer()), src: 'live' }; } catch (e) { console.warn(part + ' file not loaded', e); }
+      return null;
+    };
+    const [c, s] = await Promise.all([one('cons', EPRParser.parseBatchFile), one('sap', EPRParser.parseSapSummary)]);
+    if (c) window.LIVE_CONS = c;
+    if (s) window.LIVE_SAP = s;
+  }
+  function extrasNow() {
+    const get = (live, def, fn) => { if (live) return live; if (def) { try { return { data: fn(b64ToBuf(def.base64)), src: 'saved' }; } catch (e) { console.warn('saved side file unreadable', e); } } return null; };
+    return { cons: get(window.LIVE_CONS, window.DEFAULT_CONS, EPRParser.parseBatchFile), sap: get(window.LIVE_SAP, window.DEFAULT_SAP, EPRParser.parseSapSummary) };
+  }
+  const tankersAt = (model, pl, from, to) => model.procurement.filter((r) => !r.cancelled).flatMap((r) => r.tankers.filter((t) => t.arrived && !t.cancelled && (t.plant || r.plant) === pl && (from == null ? !t.actual : t.actual && +t.actual >= from && +t.actual < to)));
+  /**
+   * Consumption comes from the batch file when there is one (it replaces the blend table on Plant Stock).
+   * Stock is anchored on the latest SAP month-end closing stock: closing + arrivals since - blends since.
+   */
+  function applyExtras(model) {
+    const { cons, sap } = extrasNow(), st = model.stock;
+    st.usageSrc = 'Plant Stock sheet';
+    if (cons && cons.data.length) {
+      st.usage = cons.data; st.usageSrc = cons.src === 'live' ? 'batch consumption file' : 'batch consumption file (saved copy)';
+      st.plants.forEach((p) => { const u = sum(cons.data.filter((x) => x.plant === p.plant && x.date <= model.asOf), (x) => x.mt); p.stock += p.used - u; p.used = u; });
+    }
+    st.plants.forEach((p) => { p.calcStock = p.stock; });
+    const s = sap && sap.data.length ? sap.data[sap.data.length - 1] : null;
+    model.sap = s ? Object.assign({ src: sap.src }, s) : null;
+    if (s) {
+      const now = +model.asOf + DAY;
+      st.plants.forEach((p) => {
+        const sp = s.plants.find((x) => x.plant === p.plant);
+        if (!sp || now < s.periodEnd) return;
+        const arrAfter = sum(tankersAt(model, p.plant, s.periodEnd, now), (t) => t.received || t.qty);
+        const useAfter = sum(st.usage.filter((u) => u.plant === p.plant && +u.date >= s.periodEnd && +u.date < now), (u) => u.mt);
+        p.sapAnchor = { closing: sp.closing, at: new Date(s.periodEnd), arrAfter, useAfter };
+        p.stock = sp.closing + arrAfter - useAfter;
+      });
+    }
+    st.plants.forEach((p) => { p.free = p.capacity - p.stock; p.projected = p.stock + p.pipeline; });
+  }
+  /** Tracker vs the SAP month-end summary. */
+  function sapCheck() {
+    const m = state.model, s = m.sap;
+    if (!s) return null;
+    const from = s.month, to = s.periodEnd;
+    const rows = s.plants.filter(inPlant).map((sp) => {
+      const p = m.stock.plants.find((x) => x.plant === sp.plant);
+      const recv = sum(tankersAt(m, sp.plant, from, to), (t) => t.received || t.qty);
+      const undated = sum(tankersAt(m, sp.plant, null), (t) => t.received || t.qty);
+      const used = sum(m.stock.usage.filter((u) => u.plant === sp.plant && +u.date >= from && +u.date < to), (u) => u.mt);
+      const close = p ? p.calcStock - (p.sapAnchor ? p.sapAnchor.arrAfter - p.sapAnchor.useAfter : 0) : null;
+      const lastUse = m.stock.usage.filter((u) => u.plant === sp.plant).reduce((a, u) => (!a || u.date > a ? u.date : a), null);
+      return { plant: sp.plant, sap: sp, recv, undated, used, close, lastUse };
+    });
+    const key = (po) => String(po || '').replace(/\D/g, '');
+    const byPo = new Map(m.procurement.filter((r) => !r.cancelled).map((r) => [key(r.po), r]));
+    const pend = s.pending.filter(inPlant).map((x) => { const r = byPo.get(key(x.po)); return { x, r, diff: r ? r.balance - x.balance : null }; });
+    const listed = new Set(s.pending.map((x) => key(x.po)));
+    const extra = m.procurement.filter((r) => !r.cancelled && !r.delivered && inPlant(r) && !listed.has(key(r.po)));
+    const off = (a, b) => Math.abs(a - b) >= 0.5;
+    const issues = rows.filter((o) => off(o.recv, o.sap.received) || off(o.used, o.sap.consumed) || (o.close != null && off(o.close, o.sap.closing))).length
+      + pend.filter((o) => !o.r || off(o.diff, 0)).length + extra.length;
+    return { s, rows, pend, extra, issues, off };
+  }
+  function sapCard(c) {
+    if (!c) return '';
+    const { s, rows, pend, extra, off } = c, mo = fmonth(s.month), end = fdate(new Date(s.periodEnd));
+    const cmp = (t, sv, what) => `<td class="n" data-label="${what}: SAP">${inr(sv, 1)}</td><td class="n" data-label="${what}: tracker">${t == null ? '–' : inr(t, 1)}</td><td data-label="">${t == null ? '' : off(t, sv) ? pill('warning', (t > sv ? '+' : '') + inr(t - sv, 1)) : pill('good', 'Match')}</td>`;
+    const notes = [];
+    rows.forEach((o) => {
+      if (off(o.used, o.sap.consumed)) notes.push(`<b>${esc(o.plant)} consumption:</b> SAP shows ${inr(o.sap.consumed, 1)} MT used in ${esc(mo)}, the ${esc(state.model.stock.usageSrc)} has ${inr(o.used, 1)} MT${o.lastUse ? ` (last batch ${fshort(o.lastUse)})` : ''}. Add the missing batches there.`);
+      if (off(o.recv, o.sap.received)) notes.push(`<b>${esc(o.plant)} receipts:</b> SAP ${inr(o.sap.received, 1)} MT vs ${inr(o.recv, 1)} MT with an arrival date in ${esc(mo)} on PO Deliveries${o.undated > 0.01 ? `; ${inr(o.undated, 1)} MT more has arrived with no date` : ''}. Check the arrival dates and quantities.`);
+    });
+    if (extra.length) notes.push(`<b>Closed in SAP, still open here:</b> ${extra.map((r) => `${esc(r.id)} (${inr(r.balance, 2)} MT left)`).join(', ')}. If nothing more is coming, set Delivered? = Yes on RRBO Procurement.`);
+    return `<div class="card sap section">
+      <div class="card-head"><div><h3>SAP month-end check · ${esc(mo)}</h3><p class="hint">SAP figures from the RRBO Summary file${s.src === 'saved' ? ' (saved copy)' : ''}. Tracker figures from PO Deliveries and the ${esc(state.model.stock.usageSrc)}. Stock shown across the tracker starts from SAP's closing stock on ${end}.</p></div>
+        ${c.issues ? pill('warning', c.issues + ' to check') : pill('good', 'All match')}</div>
+      <div class="table-wrap"><table class="sap-t"><thead>
+        <tr><th rowspan="2">Plant</th><th colspan="3" class="grp">Received in ${esc(mo)} (MT)</th><th colspan="3" class="grp">Consumed in ${esc(mo)} (MT)</th><th colspan="3" class="grp">Stock on ${esc(end)} (MT)</th></tr>
+        <tr>${'<th class="n">SAP</th><th class="n">Tracker</th><th></th>'.repeat(3)}</tr></thead>
+        <tbody>${rows.map((o) => `<tr><td data-label="Plant"><b>${esc(o.plant)}</b></td>${cmp(o.recv, o.sap.received, 'Received')}${cmp(o.used, o.sap.consumed, 'Consumed')}${cmp(o.close, o.sap.closing, 'Stock ' + fshort(new Date(s.periodEnd)))}</tr>`).join('')}</tbody></table></div>
+      ${notes.length ? `<ul class="sap-notes">${notes.map((n) => `<li>${n}</li>`).join('')}</ul>` : ''}
+      <details class="sap-po"><summary>Pending POs: SAP vs tracker (${pend.length} in SAP${extra.length ? `, ${extra.length} more open here` : ''})</summary>
+      <div class="table-wrap"><table><thead><tr><th>PO</th><th>Vendor</th><th>Plant</th><th class="n">PO qty</th><th class="n">Balance in SAP</th><th class="n">Balance here</th><th></th></tr></thead>
+        <tbody>${pend.map((o) => `<tr${o.r ? ` class="clickable" data-id="${esc(o.r.id)}" tabindex="0"` : ''}><td>${o.r ? `<b>${esc(o.r.id)}</b> · ` : ''}${esc(o.x.po)}</td><td>${esc(o.r ? o.r.supplier : o.x.supplier)}</td><td>${esc(o.x.plant)}</td><td class="n">${inr(o.x.qty, 0)}</td><td class="n">${inr(o.x.balance, 2)}</td><td class="n">${o.r ? inr(o.r.balance, 2) : '–'}</td><td>${!o.r ? pill('warning', 'Not in tracker') : off(o.diff, 0) ? pill('warning', 'Differs') : pill('good', 'Match')}</td></tr>`).join('')}
+        ${extra.map((r) => `<tr class="clickable" data-id="${esc(r.id)}" tabindex="0"><td><b>${esc(r.id)}</b> · ${esc(r.po)}</td><td>${esc(r.supplier)}</td><td>${esc(r.plant)}</td><td class="n">${inr(r.poQty, 0)}</td><td class="n">closed</td><td class="n">${inr(r.balance, 2)}</td><td>${pill('warning', 'Close here?')}</td></tr>`).join('')}</tbody></table></div></details>
+    </div>`;
   }
   function useFallback() {
     try {
@@ -429,6 +520,8 @@
     if (confirm.length) add('warning', `Mark Delivered? = Yes on ${confirm.length} arrived PO${confirm.length > 1 ? 's' : ''}`, mt(sum(confirm, (r) => r.received), 0), { ids: idsOf(confirm), note: 'Until then the stock is not counted at the plant.', go: 'sourcing|Arrived – confirm delivery|all' });
     const lastBlend = m.stock.usage.filter(inPlant).reduce((a, u) => (!a || u.date > a ? u.date : a), null);
     if (lastBlend && daysBetween(lastBlend, m.asOf) > 14) add('warning', `No blends logged${state.filters.plant ? ' at ' + esc(state.filters.plant) : ''} since ${fshort(lastBlend)}`, daysBetween(lastBlend, m.asOf) + ' days', { note: 'Plant stock is overstated until the blend log is brought up to date.', go: 'consumption' });
+    const sc = sapCheck();
+    if (sc && sc.issues) add('warning', `Tracker differs from SAP month-end (${fmonth(sc.s.month)})`, `${sc.issues} item${sc.issues === 1 ? '' : 's'}`, { note: 'Receipts, consumption, stock or open POs do not agree with the RRBO Summary.', go: 'plant' });
     const review = m.checks.filter((c) => c.status !== 'PASS');
     if (review.length) add('info', 'Workbook checks need review', `${review.length} of ${m.checks.length}`, { go: 'checks' });
     return items;
@@ -1182,7 +1275,7 @@
       <div class="grid g-2 section">
         <div class="card plant">
           <dl class="kv">
-            <div><dt>Stock in tank now</dt><dd>${mt(p.stock)}</dd></div><div><dt>Free space now</dt><dd>${mt(Math.max(0, p.capacity - p.stock))}</dd></div>
+            <div><dt>Stock in tank now</dt><dd>${mt(p.stock)}${p.sapAnchor ? `<div class="muted small">${p.sapAnchor.arrAfter > 0.01 || p.sapAnchor.useAfter > 0.01 ? `SAP ${fshort(p.sapAnchor.at)} ${inr(p.sapAnchor.closing, 1)}${p.sapAnchor.arrAfter > 0.01 ? ' + ' + inr(p.sapAnchor.arrAfter, 1) + ' arrived' : ''}${p.sapAnchor.useAfter > 0.01 ? ' − ' + inr(p.sapAnchor.useAfter, 1) + ' used' : ''} since` : `SAP closing stock, ${fshort(p.sapAnchor.at)}`}</div>` : ''}</dd></div><div><dt>Free space now</dt><dd>${mt(Math.max(0, p.capacity - p.stock))}</dd></div>
             <div><dt>Received to date</dt><dd>${mt(p.received)}</dd></div><div><dt>Used to date</dt><dd>${mt(p.used)}</dd></div>
             <div><dt>Tankers to arrive</dt><dd>${mt(sum(open, (t) => t.qty), 0)} <span class="muted small">(${open.length} tanker${open.length === 1 ? '' : 's'}, ${new Set(open.map((t) => t.po.id)).size} PO${new Set(open.map((t) => t.po.id)).size === 1 ? '' : 's'})</span></dd></div>
             <div><dt>Usage run-rate</dt><dd>${mt(rr.perMonth, 1)} / month <span class="muted small">(${rr.months.length ? 'avg of ' + rr.months.slice().reverse().map(fmonth).join(', ') : 'no blends logged'})</span></dd></div>
@@ -1205,7 +1298,7 @@
       { label: 'Arrived', color: '--series-1', data: months.map((mo) => sum(m.procurement.filter((r) => r.received > 0 && r.arrivalDate && inPlant(r) && monthOf(r.arrivalDate) === mo), (r) => r.received)) },
       { label: 'Used in blending', color: '--series-3', data: months.map((mo) => sum(m.stock.usage.filter((u) => inPlant(u) && u.month === mo), (u) => u.mt)) },
     ];
-    root.innerHTML = `${sections || '<p class="muted">No plant stock data in the workbook.</p>'}
+    root.innerHTML = `${sapCard(sapCheck())}${sections || '<p class="muted">No plant stock data in the workbook.</p>'}
       <div class="grid g-2 section">${chartCard('chRecv', 'RRBO arrived vs used, by month', 'MT arrived at plants (by arrival date) and MT used in blends', months.map(fmonth), recvSeries, {})}</div>`;
     bindPoRows();
   }
@@ -1259,7 +1352,7 @@
       <div class="table-wrap section"><table><thead><tr><th>Product blended</th><th>Plant</th>${hasPlan ? '<th class="n">Plan (MT)</th>' : ''}<th class="n">Blend entries</th><th class="n">RRBO used (MT)</th><th class="n">Share</th><th>Last blend</th></tr></thead>
         <tbody>${prods.map((o) => `<tr><td>${esc(o.product)}</td><td>${esc(o.plant)}</td>${hasPlan ? `<td class="n">${o.plan ? inr(o.plan, 1) : '–'}</td>` : ''}<td class="n">${o.n}</td><td class="n">${inr(o.mt, 2)}</td><td class="n">${pct(o.mt, actualSel)}%</td><td>${fdate(o.last)}</td></tr>`).join('') || `<tr><td colspan="7" class="muted">No blends logged for ${esc(monthLabel())}.</td></tr>`}</tbody>
         <tfoot><tr><td colspan="${hasPlan ? 3 : 2}">Total</td><td class="n">${inSel.length}</td><td class="n">${inr(actualSel, 2)}</td><td class="n">${actualSel ? '100%' : ''}</td><td></td></tr></tfoot></table></div>
-      <h2 class="section-title">Blend log <small>${esc(monthLabel())} · newest first</small></h2>
+      <h2 class="section-title">Blend log <small>${esc(monthLabel())} · newest first · from the ${esc(m.stock.usageSrc)}</small></h2>
       <div class="table-wrap section"><table><thead><tr><th>Usage ID</th><th>Date</th><th>Plant</th><th>Product</th><th>Batch / reference</th><th class="n">RRBO used (MT)</th></tr></thead>
         <tbody>${log.map((u) => `<tr><td>${esc(u.id)}</td><td class="nowrap">${fdate(u.date)}</td><td>${esc(u.plant)}</td><td>${esc(u.product)}</td><td class="small">${esc(u.batch)}</td><td class="n">${inr(u.mt, 3)}</td></tr>`).join('') || `<tr><td colspan="6" class="muted">No blends logged for ${esc(monthLabel())}.</td></tr>`}</tbody></table></div>`;
   }
@@ -1496,6 +1589,7 @@
         ${kpi('Collection rows with gaps', String(collIssues.length), 'date or barrels missing')}
         ${kpi('Blend log runs to', lastBlend ? fdate(lastBlend) : '–', behind > 14 ? `<b class="overdue">${behind} days behind the as-of date</b>` : 'up to date')}
       </div>
+      ${sapCard(sapCheck())}
       <h2 class="section-title">Workbook model checks <small>from the “Checks” sheet. All should read PASS.</small></h2>
       <div class="table-wrap section"><table><thead><tr><th>Status</th><th>Check</th><th class="n">Issues / delta</th><th>Where to fix</th><th>Rule</th></tr></thead>
       <tbody>${checks.map((c) => `<tr><td>${c.status === 'PASS' ? pill('good', 'Pass') : pill('serious', 'Review')}</td><td>${esc(c.check)}</td><td class="n">${c.count == null ? '–' : inr(c.count, c.count % 1 ? 2 : 0)}</td><td class="small">${esc(c.where)}</td><td class="small muted">${esc(c.rule)}</td></tr>`).join('')}</tbody></table></div>
@@ -1544,7 +1638,7 @@
       t.classList.add('stack'); t.parentElement.classList.add('stackable');
       t.querySelectorAll('tbody tr').forEach((tr) => {
         let i = 0;
-        [...tr.children].forEach((td) => { if (td.colSpan === 1) td.setAttribute('data-label', heads[i] || ''); i += td.colSpan || 1; });
+        [...tr.children].forEach((td) => { if (td.colSpan === 1 && !td.hasAttribute('data-label')) td.setAttribute('data-label', heads[i] || ''); i += td.colSpan || 1; });
       });
     });
   }

@@ -791,3 +791,12 @@ ol.timeline li b { color: var(--text-primary); }
 .ab-bar i.est { background: repeating-linear-gradient(135deg, var(--c) 0 5px, color-mix(in srgb, var(--c) 45%, transparent) 5px 10px); }
 .ab-col.nodate .ab-bar i { opacity: 1; }
 .swatch.est-sw { background: repeating-linear-gradient(135deg, var(--series-3) 0 3px, transparent 3px 6px); border: 1px solid var(--series-3); }
+
+/* ---------- SAP month-end check ---------- */
+.sap .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.sap-t th.grp { text-align: center; border-bottom: 1px solid var(--grid); }
+.sap-t td, .sap-t th { white-space: nowrap; }
+.sap-notes { margin: 12px 0 4px; padding-left: 18px; display: grid; gap: 6px; font-size: 13px; color: var(--text-secondary); }
+.sap-po { margin-top: 10px; }
+.sap-po summary { cursor: pointer; font-weight: 700; font-size: 13px; color: var(--series-1); padding: 6px 0; }
+@media (max-width: 719px) { .sap .card-head { flex-direction: column; gap: 6px; } .sap-t.stack td[data-label=""] { text-align: right; border-bottom: 1px solid var(--grid); padding-bottom: 8px; } }

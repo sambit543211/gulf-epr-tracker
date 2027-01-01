@@ -566,11 +566,82 @@
     };
   }
 
+
+  const MON = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+  const plantOf = (t) => { const x = String(t || '').toLowerCase(); return /silvas/.test(x) ? 'Silvassa' : /chenn/.test(x) ? 'Chennai' : ''; };
+  const readWb = (buf) => XLSX.read(buf, { type: 'array', cellDates: false, cellFormula: false, cellHTML: false, cellStyles: false });
+  const grid = (ws) => XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null, blankrows: false });
+  const lnorm = (v) => String(v == null ? '' : v).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+  /**
+   * Batch-wise consumption file (SAP export), one sheet per plant:
+   * Order | Material | Product Name | Batch No. | Batch Qty (Kg) | Storage Location | Material Description | RRBO Qty (Kg) | Posting Date
+   */
+  function parseBatchFile(arrayBuffer) {
+    const wb = readWb(arrayBuffer), usage = [];
+    wb.SheetNames.forEach((name) => {
+      const rows = grid(wb.Sheets[name]);
+      let plant = plantOf(name), hi = -1;
+      rows.some((r, i) => { if (!plant) plant = plantOf(r.join(' ')); if (r.some((v) => /rrbo qty/.test(lnorm(v))) && r.some((v) => /posting date/.test(lnorm(v)))) { hi = i; return true; } return false; });
+      if (hi < 0 || !plant) return;
+      const h = rows[hi].map(norm), col = (re) => h.findIndex((x) => re.test(x));
+      const cQ = col(/rrbo qty/), cD = col(/posting date/), cB = col(/batch no/), cP = col(/product name/), cO = col(/^order$/);
+      rows.slice(hi + 1).forEach((r) => {
+        const d = excelDate(r[cD]), kg = num(r[cQ]);
+        if (!d || kg == null || !kg) return;
+        usage.push({ id: str(r[cO]) || str(r[cB]), date: d, month: Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), plant,
+          product: str(r[cP]), batch: str(r[cB]), mt: kg / 1000, src: 'batch file' });
+      });
+    });
+    return usage.sort((a, b) => a.date - b.date);
+  }
+
+  /**
+   * Monthly SAP summary ("RRBO Status 01 to 31 December"; one sheet per month named like "Dec. 26"):
+   * received, consumed and closing stock per plant, and the pending POs with their balances.
+   */
+  function parseSapSummary(arrayBuffer) {
+    const wb = readWb(arrayBuffer), months = [];
+    wb.SheetNames.forEach((name) => {
+      const rows = grid(wb.Sheets[name]);
+      const flat = rows.map((r) => r.map((v) => (v == null ? '' : String(v))).join(' '));
+      const title = flat.find((t) => /rrbo status/i.test(t)) || '';
+      const mm = (title.match(/(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*/i) || name.match(/(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i) || [])[1];
+      const yy = (name.match(/(\d{2,4})\s*$/) || title.match(/(20\d\d)/) || [])[1];
+      if (mm == null || !yy) return;
+      const mo = Date.UTC(yy.length === 2 ? 2000 + +yy : +yy, MON[mm.toLowerCase().slice(0, 3)], 1);
+      const plants = [], pending = [];
+      let mode = '', curPlant = '';
+      rows.forEach((r) => {
+        const cells = r.map(norm), line = cells.join(' ');
+        if (/plants? rrbo received/.test(line)) { mode = 'stock'; return; }
+        if (/pending purchase orders/.test(line)) { mode = 'pend0'; return; }
+        if (mode === 'pend0' && /po qty/.test(line)) { mode = 'pend'; return; }
+        const i = r.findIndex((v) => v != null && String(v).trim() !== '');
+        if (i < 0) return;
+        if (mode === 'stock') {
+          const pl = plantOf(r[i]);
+          const nums = r.slice(i + 1).map(num).filter((v) => v != null);
+          if (pl && nums.length >= 3) plants.push({ plant: pl, received: nums[0], consumed: nums[1], closing: nums[2] });
+        } else if (mode === 'pend') {
+          if (/grand total/.test(line)) { mode = ''; return; }
+          if (plantOf(r[i])) curPlant = plantOf(r[i]);
+          const nums = r.map(num), poI = nums.findIndex((v) => v != null && v > 1e8);
+          if (poI < 0) return;
+          const sup = r.slice(0, poI).map((v) => str(v)).filter((v) => v && !plantOf(v)).pop() || '';
+          pending.push({ plant: curPlant, supplier: sup.trim(), po: String(nums[poI]), qty: nums[poI + 1] || 0, received: nums[poI + 2] || 0, balance: nums[poI + 3] || 0 });
+        }
+      });
+      if (plants.length) months.push({ sheet: name, month: mo, periodEnd: Date.UTC(new Date(mo).getUTCFullYear(), new Date(mo).getUTCMonth() + 1, 1), plants, pending });
+    });
+    return months.sort((a, b) => a.month - b.month);
+  }
+
   /** A workbook that holds only the OEM liability table (the separate OEM sheet). */
   function parseOem(arrayBuffer) {
     const wb = XLSX.read(arrayBuffer, { type: 'array', cellDates: false, cellFormula: false, cellHTML: false, cellStyles: false });
     return parseOemLiability(wb);
   }
 
-  global.EPRParser = { parse, parseOem, excelDate, refinerName, refinerKey, fyLabel, fyStart };
+  global.EPRParser = { parse, parseOem, parseBatchFile, parseSapSummary, excelDate, refinerName, refinerKey, fyLabel, fyStart };
 })(window);

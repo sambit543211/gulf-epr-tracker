@@ -4,6 +4,8 @@
 //   SP_URL       – a OneDrive / SharePoint "Anyone with the link" share link to an .xlsx
 //   SOURCE       – "sharepoint" to read SP_URL by default; otherwise the Google Sheet is read
 //   OEM_SHEET_ID – separate OEM liability Google Sheet (?part=oem)
+//   CONS_URL     – OneDrive "Anyone" link to the batch-wise RRBO consumption file (?part=cons)
+//   SAP_URL      – OneDrive "Anyone" link to the monthly SAP RRBO summary file (?part=sap)
 // ?src=sp or ?src=google picks a source for one request; ?b64=1 returns the file as base64 text (for checks).
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
@@ -12,6 +14,12 @@ function sourceUrl(req) {
   if (q.part === 'oem') {
     const id = process.env.OEM_SHEET_ID;
     return id ? { kind: 'google', url: `https://docs.google.com/spreadsheets/d/${encodeURIComponent(id)}/export?format=xlsx` } : { missing: 'OEM_SHEET_ID', status: 404 };
+  }
+  const PARTS = { cons: 'CONS_URL', sap: 'SAP_URL' };
+  if (PARTS[q.part]) {
+    const u = process.env[PARTS[q.part]];
+    if (!u) return { missing: PARTS[q.part], status: 404 };
+    return { kind: 'sharepoint', url: u + (u.includes('?') ? '&' : '?') + 'download=1', alt: u, part: q.part };
   }
   const wantSp = q.src ? q.src === 'sp' : /^sharepoint$/i.test(process.env.SOURCE || '');
   if (wantSp) {
@@ -55,7 +63,7 @@ module.exports = async (req, res) => {
     }
     const type = r.headers.get('content-type') || '';
     const isZip = zip(buf);
-    if ((!r.ok || !isZip) && src.kind === 'sharepoint' && !(req.query && req.query.src) && process.env.SHEET_ID) {
+    if ((!r.ok || !isZip) && src.kind === 'sharepoint' && !src.part && !(req.query && req.query.src) && process.env.SHEET_ID) {
       // OneDrive failed: serve the Google Sheet rather than nothing, and say so.
       const g = await fetch(`https://docs.google.com/spreadsheets/d/${encodeURIComponent(process.env.SHEET_ID)}/export?format=xlsx`, { redirect: 'follow' });
       const gb = Buffer.from(await g.arrayBuffer());
