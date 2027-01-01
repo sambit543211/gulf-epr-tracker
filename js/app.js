@@ -599,10 +599,10 @@
     const valuePend = sum(openA, (r) => valueL(r, Math.max(0, r.balance - Math.min(r.inTransit, r.balance))));
     const nOf = (fn) => f.act.filter(fn).length;
     const four = [
-      { k: 'ordered', label: 'Ordered', mt: f.ordered, color: 'var(--hero-fg-2)', sub: `${f.act.length} PO${f.act.length === 1 ? '' : 's'}${value ? ' · ' + money(value) : ''}` },
-      { k: 'delivered', label: 'Delivered', mt: f.recv, color: 'var(--series-1)', sub: `${pct(f.recv, f.ordered)}%${valueRecv ? ' · ' + money(valueRecv) : ''}` },
+      { k: 'ordered', label: 'Contracted', mt: f.ordered, color: 'var(--hero-fg-2)', sub: `${f.act.length} PO${f.act.length === 1 ? '' : 's'}${value ? ' · ' + money(value) : ''}` },
+      { k: 'delivered', label: 'Arrived', mt: f.recv, color: 'var(--series-1)', sub: `${pct(f.recv, f.ordered)}%${valueRecv ? ' · ' + money(valueRecv) : ''}` },
       { k: 'transit', label: 'In transit', mt: f.transit, color: 'var(--series-3)', sub: f.transit > 0.01 ? `${nOf((r) => !r.delivered && r.inTransit > 0.01)} PO${nOf((r) => !r.delivered && r.inTransit > 0.01) === 1 ? '' : 's'}${valueTransit ? ' · ' + money(valueTransit) : ''}` : 'nothing dispatched' },
-      { k: 'pending', label: 'Pending', mt: f.rest, color: 'var(--series-2)', sub: `not dispatched${valuePend ? ' · ' + money(valuePend) : ''}` },
+      { k: 'pending', label: 'Yet to dispatch', mt: f.rest, color: 'var(--series-2)', sub: `not left the re-refiner${valuePend ? ' · ' + money(valuePend) : ''}` },
     ];
     const pend = pendingTankers(rows).sort(byDate);
     const late = pend.filter((t) => t.overdue);
@@ -656,6 +656,7 @@
             ${four.map((x) => `<div class="four-k k-${x.k}"><span class="fl"><i style="background:${x.color}"></i>${x.label}</span><b>${x.mt < 0.05 ? "0" : inr(x.mt, x.mt >= 100 ? 0 : 1)}<small> MT</small></b><span class="fs">${x.sub}</span></div>`).join('')}
           </div>
           ${flowBar(f, 'Orders')}
+          <div class="line">Yet to arrive <b>${inr(f.toCome, 1)} MT</b>${f.toCome > 0.01 ? ` (${inr(f.transit, 1)} in transit + ${inr(f.rest, 1)} yet to dispatch)` : ''}</div>
           <div class="line">${next ? `Next tanker <b>${fshort(next.expected)}</b>` : f.toCome > 0.01 ? 'No tanker dates yet' : 'All delivered'}${late.length ? ` · <b class="late-txt">${late.length} late</b>` : ''}${f.short > 0.5 ? ` · ${inr(f.short, 1)} MT short-closed on delivered POs` : ''}</div>
           <button class="go-pill no-print" data-goto="sourcing||${sel === 'all' || sel === 'every' ? 'all' : 'month'}">See these POs <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
         </div>
